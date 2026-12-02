@@ -24,7 +24,7 @@ flowchart LR
 
     cc -- "MCP over HTTP<br/>/mcp + bearer token" --> mcp
     cc -- "POST /upload/{token}" --> mcp
-    browser -- "GET /images/{id}.png<br/>GET+POST /upload/{token}" --> mcp
+    browser -- "GET /images/{id}.png, /videos/{id}.mp4<br/>GET+POST /upload/{token}" --> mcp
     mcp -- "HTTP API<br/>/prompt /history /view /upload/image" --> comfy
     mcp --- vol
     comfy --- models
@@ -61,26 +61,28 @@ flowchart TB
         boxes["boxes.py<br/>layout rows"]
         comfy["comfy_client.py<br/>ComfyUI HTTP API"]
         store["images.py<br/>ImageStore"]
+        jobs["video_jobs.py<br/>VideoJobs"]
     end
 
     data[("workflows/<br/>*.json, nodes.yaml, prompts/")]
 
     server --> service --> tools --> flux
     tools --> results
-    flux --> wf & comfy & store & boxes
+    flux --> wf & comfy & store & boxes & jobs
     wf --> data
 ```
 
 | Module | Responsibility |
 |---|---|
 | `server.py` | Server metadata, the instructions sent to client LLMs, bearer-token auth for `/mcp`, startup checks, `main()` |
-| `service.py` | Builds everything at startup, registers every `features/*/tool.py`, serves `/images/<id>.png` and, over HTTP, the `/upload/<token>` routes |
+| `service.py` | Builds everything at startup, registers every `features/*/tool.py`, serves `/images/<id>.png`, `/videos/<id>.mp4` and, over HTTP, the `/upload/<token>` routes |
 | `features/*/tool.py` | Tool signatures and docstrings (what the client LLM sees). Thin: they call `FluxService` |
-| `results.py` | Maps errors to MCP tool errors, forwards progress, builds the preview + URL result |
+| `results.py` | Maps errors to MCP tool errors, forwards progress, builds the preview + URL result, waits on video jobs |
 | `flux_service.py` | The real work: limits, seeds, sizes, loading input images, choosing a workflow, running it, storing outputs |
 | `workflows.py` | Loads workflow JSON + `nodes.yaml` and fills in parameters (see below) |
 | `comfy_client.py` | `submit`, `wait`, `fetch`, `upload`, `cancel`, `free` against ComfyUI's HTTP API |
-| `images.py` | Saves PNGs under random ids, resolves ids, makes JPEG previews |
+| `images.py` | Saves PNGs and MP4s (with a poster frame and JSON sidecar) under random ids, resolves ids, makes JPEG previews |
+| `video_jobs.py` | Runs video renders as background tasks under a job id, keeps their progress and result |
 | `boxes.py` | Validates bounding boxes and turns them into the layout rows FLUX 3 expects |
 | `uploads.py` | Short-lived upload links: tokens kept as sha256 hashes, per-link file limits, expiry |
 | `auth.py` | Constant-time bearer-token check for `/mcp` |
@@ -138,8 +140,101 @@ Python changes.
 | `edit` / `edit_hq` | `flux3_klein_edit.json` | `edit_image` |
 | `upscale` | `upscale.json` | `upscale_image` |
 | `remove_background` | `remove_background.json` | `remove_background` |
+| `video_t2v` / `video_t2v_hq` | `wan22_t2v.json` | `generate_video` |
+| `video_i2v` / `video_i2v_hq` | `wan22_i2v.json` | `animate_image` |
+| `video_flf` / `video_flf_hq` | `wan22_flf.json` | `interpolate_video` |
+| `join_videos` | `join_videos.json` | `generate_long_video` |
 
 The `_hq` entries reuse the same graphs; only their `defaults` differ.
+
+### The video graphs
+
+Wan 2.2 A14B is two 14B models: a high-noise expert lays out the motion in the first half of
+the steps, and a low-noise expert adds the detail in the rest. Two `KSamplerAdvanced` nodes
+share one step count and split it (`split` sets the first one's `end_at_step` and the second
+one's `start_at_step`).
+
+```mermaid
+flowchart LR
+    hi["1 UNETLoader<br/>high-noise expert"] --> dhi["15 SelectModelDevice"] --> lhi["18 Lightning LoRA"] --> shi["20 ModelSamplingSD3"] --> ks1
+    lo["2 UNETLoader<br/>low-noise expert"] --> dlo["16 SelectModelDevice"] --> llo["19 Lightning LoRA"] --> slo["21 ModelSamplingSD3"] --> ks2
+    te["3 CLIPLoader<br/>UMT5-XXL"] --> pos["5 positive"] & neg["6 negative"]
+    pos & neg --> lat["7 latent<br/>EmptyHunyuanLatentVideo (t2v)<br/>WanImageToVideo (i2v)<br/>WanFirstLastFrameToVideo (flf)"]
+    img["22 / 23 LoadImage<br/>(i2v, flf)"] -.-> lat
+    lat --> ks1["8 KSamplerAdvanced<br/>steps 0..split"] --> ks2["9 KSamplerAdvanced<br/>steps split..end"]
+    ks2 --> dec["10 VAEDecode"] --> cv["11 CreateVideo 16 fps"] --> sv["12 SaveVideo mp4"]
+    dec --> pf["13 ImageFromBatch<br/>middle frame"] --> si["14 SaveImage<br/>poster"]
+    dec --> lf["24 ImageFromBatch<br/>last frame"] --> sl["25 SaveImage<br/>last frame"]
+```
+
+`nodes.yaml` names each graph's output nodes (`outputs: {video, poster, last_frame}`), and
+`comfy_client` reports which node saved each file, so the service doesn't guess from file
+names. The last frame is stored as an ordinary image, so any clip can be continued.
+
+`quality="fast"` keeps the template's Lightning LoRAs (4 steps, CFG 1, shift 5). `"high"` sets
+their strength to 0, which makes ComfyUI skip them, and runs 20 steps at CFG 3.5, shift 8. The
+graphs have no upsampler, so the prompt goes straight to node 5 (`params.prompt`). `SaveVideo`
+reports its file in `/history` as an animated "image"; `comfy_client` sorts those into
+`JobOutput.videos`.
+
+### Video jobs
+
+```mermaid
+sequenceDiagram
+    participant C as MCP client
+    participant T as video tool
+    participant F as FluxService
+    participant J as VideoJobs
+    participant Q as ComfyUI
+
+    C->>T: generate_video(prompt, ...)
+    T->>F: generate_video(...)
+    F->>F: validate, upload input frames, fill graph
+    F->>J: start(run)
+    J-)Q: background task: submit, poll, fetch, store
+    T->>J: wait up to FLUX_VIDEO_WAIT_S
+    alt finished
+        T-->>C: MP4 URL + poster frame
+    else still running
+        T-->>C: {job_id, status}
+        loop until done
+            C->>T: check_video(job_id, wait_s)
+            T->>J: wait up to wait_s
+        end
+        T-->>C: MP4 URL + poster frame
+    end
+```
+
+### Long videos
+
+`generate_long_video` is one job that runs several ComfyUI jobs in turn:
+
+```mermaid
+flowchart TD
+    s(["segments, start_image?"]) --> f{"start_image?"}
+    f -- no --> g["generate (FLUX t2i)<br/>first part's prompt"] --> k0
+    f -- yes --> k0["frame"]
+    k0 --> e{"part has end?"}
+    e -- "text" --> d["edit (FLUX) from frame<br/>→ end keyframe"] --> flf
+    e -- "image" --> flf["video_flf: frame → end"]
+    e -- no --> i2v["video_i2v from frame"]
+    flf --> n["next frame = end keyframe"]
+    i2v --> n2["next frame = clip's last frame"]
+    n & n2 --> more{"more parts?"}
+    more -- yes --> e
+    more -- no --> j["join_videos: upload clips,<br/>drop repeated first frames, one MP4"]
+```
+
+`join_videos` takes any number of clips through the same reference mechanism as `edit_image`'s
+images, extended with `chain`: each extra clip gets a copy of LoadVideo → GetVideoComponents →
+ImageFromBatch, linked into `BatchImagesNode`. Progress reads "part 2 of 4: generating".
+Everything is checked (part count, lengths, image ids and URLs) before the job starts; input
+URLs are downloaded and stored once.
+
+Bad input fails the first call, before anything is queued. A failure in ComfyUI is kept with
+the job and returned as a tool error by the call that collects it. Waiting never cancels a
+job, so a client that disconnects can pick the result up later. Jobs live in memory and are
+dropped `FLUX_VIDEO_JOB_RETENTION_S` after they finish.
 
 ### The text-to-image graph
 
@@ -213,7 +308,10 @@ flowchart LR
   seed, model, steps, inputs, boxes and the upsampled caption. The caption comes from a
   `PreviewAny` node (22) after the upsampler, whose text ComfyUI reports in `/history`.
   `get_image` reads the chunk back; without an id it returns the newest image.
-- Everything is stored as PNG, so transparency from `remove_background` survives. Previews put
+- Videos are stored as `{id}.mp4`, with `{id}.jpg` (the poster frame shown as the preview) and
+  `{id}.json` (the metadata, since MP4 has no PNG-style text chunk). They are served at
+  `/videos/{id}.mp4` with Range support, so browsers can seek. `get_image` ignores them.
+- Images are stored as PNG, so transparency from `remove_background` survives. Previews put
   transparent areas on white.
 - Tool inputs accept an id, this server's own image URL, or any http(s) URL (downloaded,
   size-capped, checked to be an image).
@@ -335,7 +433,8 @@ queued, then running, then done, and returns images of the size the graph asked 
 | `test_comfy_client.py` | Submit / poll / fetch, execution errors, timeouts and cancel |
 | `test_flux_service.py` | Limits, sizes, input loading (ids, URLs, oversized, non-images), each tool's logic |
 | `test_uploads.py` | Upload-link registry with a fake clock: hashing, limits, expiry, retention; file name cleaning |
-| `test_server.py` | Real MCP calls through an in-memory `fastmcp.Client`, `/images`, the upload-link flow and limits over HTTP (ASGI), auth |
+| `test_video_jobs.py` | Job registry: waiting without cancelling, failures, retention |
+| `test_server.py` | Real MCP calls through an in-memory `fastmcp.Client`, `/images`, `/videos`, the video job flow, the upload-link flow and limits over HTTP (ASGI), auth |
 
 The real workflows are only proven against a running ComfyUI. After changing a graph, run one
 call of each affected tool against the stack (the README has the steps).

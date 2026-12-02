@@ -34,8 +34,11 @@ async def test_tools_and_instructions(server):
         names = {t.name for t in await client.list_tools()}
         assert names == {"generate_image", "edit_image", "upscale_image", "remove_background",
                          "get_image", "unload_models", "list_models", "server_status",
-                         "create_upload_link", "check_upload"}
+                         "create_upload_link", "check_upload", "generate_video",
+                         "animate_image", "interpolate_video", "check_video",
+                         "generate_long_video"}
         assert "generate_image" in client.instructions
+        assert "check_video" in client.instructions
 
 
 async def test_generate_image_returns_preview_and_url(server):
@@ -75,7 +78,11 @@ async def test_status_and_models(server):
         status = (await client.call_tool("server_status", {})).structured_content
         models = (await client.call_tool("list_models", {})).structured_content
     assert status["devices"][0]["vram_free_gib"] == 42.0
-    assert models["workflows"] == ["edit", "edit_hq", "remove_background", "t2i", "t2i_hq", "upscale"]
+    assert models["workflows"] == [
+        "edit", "edit_hq", "join_videos", "remove_background", "t2i", "t2i_hq", "upscale",
+        "video_flf", "video_flf_hq", "video_i2v", "video_i2v_hq", "video_t2v", "video_t2v_hq",
+    ]
+    assert "loras" in models["model_files"]
 
 
 async def test_image_route(app_config, transport):
@@ -245,3 +252,61 @@ async def test_caption_get_image_and_unload(server, fake_comfy):
     assert by_id.content[1].type == "image"
     assert unloaded.structured_content["models_loaded"] is False and fake_comfy.freed == 1
     assert status["memory"]["models_loaded"] is False
+
+
+async def test_video_job_then_check_video(server, fake_comfy):
+    server.service.flux.config.video_wait_s = 0
+    async with Client(server.create_mcp_app()) as client:
+        started = await client.call_tool("generate_video", {"prompt": "a fox runs", "seed": 9})
+        job_id = started.structured_content["job_id"]
+        assert "check_video" in started.content[0].text
+        result = await client.call_tool("check_video", {"job_id": job_id, "wait_s": 5})
+        with pytest.raises(ToolError, match="Unknown or expired video job"):
+            await client.call_tool("check_video", {"job_id": "nope"})
+    text, poster = result.content
+    assert "seed 9" in text.text and "/videos/" in text.text
+    assert poster.type == "image" and poster.mime_type == "image/jpeg"
+    data = result.structured_content
+    assert data["status"] == "done" and data["frames"] == 81 and data["video"]["url"].endswith(".mp4")
+
+
+async def test_video_tool_returns_video_when_quick(server):
+    async with Client(server.create_mcp_app()) as client:
+        result = await client.call_tool("generate_video", {"prompt": "a fox runs"})
+        with pytest.raises(ToolError, match="4k\\+1"):
+            await client.call_tool("generate_video", {"prompt": "a fox", "length": 80})
+    assert result.structured_content["status"] == "done"
+
+
+async def test_video_job_failure_is_a_tool_error(server, fake_comfy):
+    fake_comfy.fail_with = "CUDA out of memory"
+    async with Client(server.create_mcp_app()) as client:
+        with pytest.raises(ToolError, match="out of memory"):
+            await client.call_tool("generate_video", {"prompt": "a fox runs"})
+
+
+async def test_video_route(app_config, transport):
+    server = make_server(app_config, transport, mode="http", token="secret")
+    app = server.create_asgi_app()
+    store = server.service.flux.store
+    stored = store.save_video(b"mp4 bytes", png(16, 16), 16, 16, {"tool": "generate_video"})
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://t") as http:
+        ok = await http.get(f"/videos/{stored.id}.mp4")
+        ranged = await http.get(f"/videos/{stored.id}.mp4", headers={"Range": "bytes=0-2"})
+        missing = await http.get(f"/videos/{'0' * 32}.mp4")
+        traversal = await http.get("/videos/..%2Fsecret.mp4")
+    assert ok.status_code == 200 and ok.headers["content-type"] == "video/mp4"
+    assert ok.content == b"mp4 bytes"
+    assert ranged.status_code == 206 and ranged.content == b"mp4"
+    assert missing.status_code == 404 and traversal.status_code == 404
+
+
+async def test_generate_long_video(server, fake_comfy):
+    segments = [{"prompt": "a fox wakes up"},
+                {"prompt": "it runs off", "end": "the fox at the forest edge"}]
+    async with Client(server.create_mcp_app()) as client:
+        result = await client.call_tool("generate_long_video", {"segments": segments})
+    data = result.structured_content
+    assert data["status"] == "done" and len(data["segments"]) == 2
+    assert len(data["keyframes"]) == 2 and data["last_frame"]["url"].endswith(".png")
+    assert "Joined from 2 parts" in result.content[0].text

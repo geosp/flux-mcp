@@ -9,7 +9,7 @@ import asyncio
 import logging
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 import httpx
@@ -26,17 +26,25 @@ class ComfyError(RuntimeError):
 
 @dataclass(frozen=True)
 class OutputImage:
-    """An image ComfyUI wrote, as listed in /history"""
+    """An image or video ComfyUI wrote, as listed in /history"""
     filename: str
     subfolder: str
     type: str
+    # Id of the node that saved it
+    node: str = ""
+    # What ComfyUI reports about the file: width, height, fps, frame_count, ...
+    info: dict[str, Any] = field(default_factory=dict, compare=False)
 
 
 @dataclass(frozen=True)
 class JobOutput:
-    """What a finished prompt produced: saved images and text from text-output nodes"""
+    """
+    What a finished prompt produced: saved images, saved videos (SaveVideo reports
+    them as animated "images") and text from text-output nodes
+    """
     images: list[OutputImage]
     texts: list[str]
+    videos: list[OutputImage] = field(default_factory=list)
 
 
 class ComfyClient:
@@ -97,7 +105,7 @@ class ComfyClient:
                 return _output_from_history(prompt_id, entry)
             if elapsed > timeout:
                 await self.cancel(prompt_id)
-                raise TimeoutError(f"Image generation did not finish within {timeout:.0f} s")
+                raise TimeoutError(f"ComfyUI did not finish the job within {timeout:.0f} s")
             if on_progress is not None:
                 await on_progress(elapsed, await self._queue_status(prompt_id))
             await asyncio.sleep(self.poll_interval)
@@ -124,7 +132,7 @@ class ComfyClient:
             logger.warning(f"Could not cancel prompt {prompt_id}: {e}")
 
     async def fetch(self, image: OutputImage) -> bytes:
-        """Download an output image"""
+        """Download an output image or video"""
         response = await self._request(
             "GET",
             "/view",
@@ -168,13 +176,16 @@ def _output_from_history(prompt_id: str, entry: dict[str, Any]) -> JobOutput:
     status = entry.get("status", {})
     if status.get("status_str") == "error":
         raise ComfyError(f"ComfyUI failed on prompt {prompt_id}: {_execution_error(status)}")
-    images = [
-        OutputImage(img["filename"], img.get("subfolder", ""), img.get("type", "output"))
-        for node_output in entry.get("outputs", {}).values()
-        for img in node_output.get("images", [])
-        if img.get("type", "output") == "output"
-    ]
-    if not images:
+    images, videos = [], []
+    for node, node_output in entry.get("outputs", {}).items():
+        found = [
+            OutputImage(img["filename"], img.get("subfolder", ""), img.get("type", "output"),
+                        str(node), img.get("metadata") or {})
+            for img in node_output.get("images", [])
+            if img.get("type", "output") == "output"
+        ]
+        (videos if any(node_output.get("animated") or []) else images).extend(found)
+    if not images and not videos:
         raise ComfyError(f"ComfyUI finished prompt {prompt_id} without saving an image")
     texts = [
         text
@@ -182,7 +193,7 @@ def _output_from_history(prompt_id: str, entry: dict[str, Any]) -> JobOutput:
         for text in node_output.get("text", [])
         if isinstance(text, str)
     ]
-    return JobOutput(images, texts)
+    return JobOutput(images, texts, videos)
 
 
 def _execution_error(status: dict[str, Any]) -> str:

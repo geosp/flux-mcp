@@ -18,7 +18,8 @@ from .service import FluxMCPService
 logger = logging.getLogger(__name__)
 
 INSTRUCTIONS = """\
-This server generates and edits images with FLUX 3 Image Klein.
+This server generates and edits images with FLUX 3 Image Klein, and makes short videos with
+Wan 2.2.
 
 - generate_image: create images from a text description. A short request is fine: by default
   a prompt upsampler expands it into a full scene caption. Set enhance_prompt=false only when
@@ -45,6 +46,17 @@ This server generates and edits images with FLUX 3 Image Klein.
   server finishes the job anyway.
 - Generation takes from several seconds to a minute (a few minutes if the models were
   unloaded); ask for count > 1 only when the user wants variations.
+- Video: generate_video (from text), animate_image (an image becomes the first frame; ideal for
+  bringing a generate_image result to life) and interpolate_video (from a first to a last
+  frame). Describe the motion and camera in the prompt. A 5 s clip takes a few minutes, so
+  these return a job_id when the video is not ready within about a minute: call
+  check_video(job_id) until it returns the MP4 URL. Tell the user it is in progress meanwhile.
+  Video results include one preview frame; give the user the MP4 URL.
+- Longer videos (one clip is about 5 s): use generate_long_video with one segment per ~5 s
+  part, in a single call. Give a segment an `end` (a short description of its last frame, or
+  an image id) whenever the story must reach a particular state; that keeps characters and
+  setting consistent. Every video result also has a last_frame image id, which animate_image
+  can continue from.
 - unload_models frees GPU memory; models reload on the next request. The server also unloads
   them by itself after a period without requests.
 """
@@ -61,7 +73,8 @@ class FluxMCPServer(BaseMCPServer):
 
     @property
     def service_description(self) -> str:
-        return "Generates and edits images with FLUX 3 Image Klein through ComfyUI."
+        return ("Generates and edits images with FLUX 3 Image Klein and makes videos with "
+                "Wan 2.2, through ComfyUI.")
 
     @property
     def service_version(self) -> str:

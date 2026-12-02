@@ -14,7 +14,11 @@ def workflows():
 
 
 def test_shipped_workflows_load(workflows):
-    assert set(workflows) == {"t2i", "edit", "t2i_hq", "edit_hq", "upscale", "remove_background"}
+    assert set(workflows) == {
+        "t2i", "edit", "t2i_hq", "edit_hq", "upscale", "remove_background",
+        "video_t2v", "video_t2v_hq", "video_i2v", "video_i2v_hq", "video_flf", "video_flf_hq",
+        "join_videos",
+    }
 
 
 def test_fill_sets_params_without_changing_template(workflows):
@@ -99,3 +103,55 @@ def test_hq_uses_base_model_defaults(workflows):
     fast = workflows["t2i"].fill("a fox")
     assert fast["1"]["inputs"]["unet_name"] == "flux3-image-klein-nvfp4.safetensors"
     assert (fast["8"]["inputs"]["steps"], fast["8"]["inputs"]["cfg"]) == (16, 1.0)
+
+
+def test_video_fill_sets_both_experts(workflows):
+    graph = workflows["video_t2v"].fill(
+        "a fox runs", False, width=480, height=832, length=49, seed=7, steps=6, split=3,
+        poster_frame=24,
+    )
+    assert graph["5"]["inputs"]["text"] == "a fox runs"
+    assert graph["7"]["inputs"] == {"width": 480, "height": 832, "length": 49,
+                                         "batch_size": 1}
+    assert graph["8"]["inputs"]["noise_seed"] == 7
+    assert (graph["8"]["inputs"]["steps"], graph["9"]["inputs"]["steps"]) == (6, 6)
+    assert graph["8"]["inputs"]["end_at_step"] == graph["9"]["inputs"]["start_at_step"] == 3
+    assert graph["13"]["inputs"]["batch_index"] == 24
+    # Fast quality keeps the template's Lightning settings
+    assert graph["18"]["inputs"]["strength_model"] == 1.0 and graph["8"]["inputs"]["cfg"] == 1.0
+
+
+def test_video_high_quality_drops_lightning(workflows):
+    graph = workflows["video_i2v_hq"].fill("waves", False, start_image="in.png")
+    assert graph["18"]["inputs"]["strength_model"] == graph["19"]["inputs"]["strength_model"] == 0
+    assert graph["8"]["inputs"]["steps"] == 20 and graph["8"]["inputs"]["end_at_step"] == 10
+    assert graph["9"]["inputs"]["cfg"] == 3.5 and graph["20"]["inputs"]["shift"] == 8.0
+    assert graph["22"]["inputs"]["image"] == "in.png"
+    assert graph["7"]["inputs"]["start_image"] == ["22", 0]
+
+
+def test_video_flf_takes_two_frames(workflows):
+    graph = workflows["video_flf"].fill("a", False, start_image="a.png", end_image="b.png")
+    assert graph["22"]["inputs"]["image"] == "a.png" and graph["23"]["inputs"]["image"] == "b.png"
+    assert graph["7"]["class_type"] == "WanFirstLastFrameToVideo"
+    with pytest.raises(KeyError):
+        workflows["video_t2v"].fill("a", False, start_image="a.png")
+
+
+def test_join_clones_the_loader_chain_per_clip(workflows):
+    join = workflows["join_videos"]
+    graph = join.fill("", False, images=["a.mp4", "b.mp4", "c.mp4"], poster_frame=100)
+    assert graph["1"]["inputs"]["file"] == "a.mp4"
+    batch = graph["4"]["inputs"]
+    assert batch["images.image0"] == ["3", 0]
+    for i, name in ((1, "b.mp4"), (2, "c.mp4")):
+        drop = batch[f"images.image{i}"][0]  # copy of node 3, fed by copies of 2 and 1
+        components = graph[drop]["inputs"]["image"][0]
+        loader = graph[components]["inputs"]["video"][0]
+        assert graph[drop]["class_type"] == "ImageFromBatch"
+        assert graph[drop]["inputs"]["batch_index"] == 1
+        assert graph[components]["class_type"] == "GetVideoComponents"
+        assert graph[loader]["inputs"]["file"] == name
+    assert graph["7"]["inputs"]["batch_index"] == 100
+    assert join.outputs == {"video": "6", "poster": "8", "last_frame": "10"}
+    assert len(join.graph) == 10  # the template is untouched

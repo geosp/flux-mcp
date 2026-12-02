@@ -1,14 +1,15 @@
 # flux-mcp
 
 An MCP server that lets any MCP client (Claude Code, Claude Desktop, Open WebUI, your own
-agents) generate and edit images with **FLUX 3 Image Klein**, running locally in ComfyUI.
+agents) generate and edit images with **FLUX 3 Image Klein** and make short videos with
+**Wan 2.2**, running locally in ComfyUI.
 
 ```
 MCP client ──streamable HTTP + bearer token──▶ flux-mcp :8300 ──HTTP──▶ ComfyUI :8188 (GPU)
 ```
 
 flux-mcp has no GPU or model code: it fills a ComfyUI workflow, submits it, waits, and returns
-a JPEG preview plus a link to the full-resolution PNG. It is built on
+a JPEG preview plus a link to the full-resolution PNG (or MP4). It is built on
 [mcp-service-kit](https://github.com/geosp/mcp-service-kit), which provides the transports,
 CLI and configuration.
 
@@ -26,6 +27,11 @@ CLI and configuration.
 | `server_status()` | ComfyUI version, queue length, free memory, whether models are loaded and when they will be unloaded |
 | `create_upload_link(max_files=5)` | A short-lived, upload-only link for getting the user's images (or files on the agent's shell) onto the server; HTTP only |
 | `check_upload(upload_id, wait_s=0)` | The image ids, file names and sizes uploaded through a link; `wait_s` (≤ 120) waits for the first one |
+| `generate_video(prompt, width=832, height=480, length=81, seed?, steps?, quality="fast", negative_prompt?)` | Text to video with Wan 2.2 A14B. `length` is in frames (4k+1, 16 fps: 81 = 5 s). `quality="high"` runs the full 20 steps instead of the 4-step Lightning LoRAs |
+| `animate_image(image, prompt, width?, height?, length=81, …)` | Image to video: the image (an id or URL, e.g. a `generate_image` result) is the first frame. Keeps its aspect ratio at about 480p unless a size is given |
+| `interpolate_video(first_image, last_image, prompt, …)` | A video that goes from the first frame to the last |
+| `generate_long_video(segments, start_image?, width?, height?, seed?, steps?, quality="fast", negative_prompt?)` | A video longer than one clip, in one call. `segments` is a list of `{prompt, end?, length=81}` parts (up to 8). Each part continues from the previous one's last frame; a part with `end` (an image id/URL, or a description that FLUX draws from the part's first frame) renders first→last frame toward it. The parts are joined into one MP4 |
+| `check_video(job_id, wait_s=50)` | The result of a video job: the MP4 or its progress |
 
 Each image result contains a text block with the seed and full-resolution URL
 (`<FLUX_PUBLIC_BASE_URL>/images/<id>.png`), one JPEG preview (longest side ≤ 1024 px) per image,
@@ -85,6 +91,33 @@ those, through `upload_id`. So a link that shows up in a transcript is harmless 
 up or expired. Links live in memory, and restarting the server closes them all. Each image is limited to
 `FLUX_MAX_INPUT_BYTES` (20 MB), must be readable by Pillow, and is stored as PNG with its
 original file name in the metadata. If any file in a POST is rejected, none of them are stored.
+
+**Videos are jobs.** A 5 s clip takes minutes, longer than most clients wait for one tool call.
+The video tools wait up to `FLUX_VIDEO_WAIT_S` (50 s); if the video isn't ready by then they
+return `{job_id, status}`, and `check_video(job_id)` waits up to another 50 s per call. A
+finished video result has the MP4 URL (`<FLUX_PUBLIC_BASE_URL>/videos/<id>.mp4`), one JPEG frame
+from the middle as a preview, and `{seed, width, height, frames, fps, video: {id, url}}`. The
+MP4 is stored next to a `<id>.json` with the same kind of metadata the PNGs carry. Every video's
+last frame is also stored as an image, and its id is in the result (`last_frame`), so a clip can
+be continued with `animate_image`. Jobs live in
+memory: after a restart of flux-mcp, `check_video` no longer knows them. Video limits: sides
+256–1280 px, 5–121 frames, an hour per job.
+
+**Long videos.** Wan 2.2 makes clips of about 5 s; longer ones loop or drift.
+`generate_long_video` renders a video in parts and joins them in one call (one job id):
+
+1. The first frame is `start_image`, or a FLUX image of the first part's prompt.
+2. For each part: if it has a text `end`, FLUX draws that frame from the part's first frame
+   (`edit_image`, so characters and setting carry over). Parts with an `end` render first→last
+   frame toward it; parts without one continue from the previous part's last frame.
+3. The next part starts from the drawn end frame when there is one (cleaner than a decoded
+   frame, so nothing drifts), otherwise from the last frame of the clip.
+4. ComfyUI joins the clips (`join_videos.json`). Every clip after the first loses its first
+   frame, because it repeats the previous clip's last; two 81-frame parts make 161 frames.
+
+The result lists each part's clip and the keyframes (image ids), so a single part can be redone
+with `interpolate_video` or `animate_image`. Time is roughly the sum of the parts.
+
 Images pasted into a chat cannot be forwarded to a tool, because the model only receives them and
 cannot hand the bytes on. In that case the model sends the user a link instead.
 
@@ -120,6 +153,24 @@ mkdir -p upscale_models && curl -L -o upscale_models/RealESRGAN_x4plus.pth \
 
 To use other files (int8, bf16, the base checkpoint), edit the loader nodes in
 `workflows/*.json`.
+
+### Wan 2.2 (video)
+
+`scripts/download_wan22.sh [MODELS_DIR]` downloads these from
+[Comfy-Org/Wan_2.2_ComfyUI_Repackaged](https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged)
+(Apache-2.0, not gated), about 66 GB:
+
+| File | Size | Role |
+|---|---|---|
+| `wan2.2_t2v_{high,low}_noise_14B_fp8_scaled.safetensors` | 2 × 14.3 GB | text-to-video experts (high-noise, then low-noise steps) |
+| `wan2.2_i2v_{high,low}_noise_14B_fp8_scaled.safetensors` | 2 × 14.3 GB | image-to-video and first+last frame experts |
+| `text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors` | 6.7 GB | text encoder |
+| `vae/wan_2.1_vae.safetensors` | 0.3 GB | VAE (the A14B models use the 2.1 VAE) |
+| `loras/wan2.2_{t2v,i2v}_lightx2v_4steps_lora_*_{high,low}_noise.safetensors` | 4 × 1.2 GB | Lightning LoRAs for `quality="fast"` |
+
+Only one 14B expert fits on a 24 GB card at a time, so ComfyUI swaps them through system RAM
+during each job; keep ~40 GB of RAM free for that. The fp8 weights run on Ampere too (ComfyUI
+upcasts them per layer), just without the fp8 speedup.
 
 ## Performance (DGX Spark / GB10, next to a running vLLM)
 
@@ -171,6 +222,9 @@ Configuration (environment or `.env`):
 | `FLUX_UPLOAD_LINK_TTL_S` | `600` | how long an upload link stays open |
 | `FLUX_UPLOAD_LINK_MAX_FILES` | `10` | most images one link may accept |
 | `FLUX_UPLOAD_LINK_MAX_ACTIVE` | `100` | most upload links open at once |
+| `FLUX_VIDEO_WAIT_S` | `50` | how long a video tool call waits before returning a job id; keep it below your client's tool timeout |
+| `FLUX_VIDEO_TIMEOUT_S` | `3600` | a video job still running after this is cancelled in ComfyUI |
+| `FLUX_VIDEO_MAX_SIDE`, `FLUX_VIDEO_MAX_FRAMES`, `FLUX_VIDEO_JOB_RETENTION_S` | `1280`, `121`, `86400` | video limits; finished jobs stay readable by `check_video` this long |
 | `FLUX_MAX_SIDE`, `FLUX_MIN_SIDE`, `FLUX_MAX_COUNT`, `FLUX_MAX_PROMPT_CHARS`, `FLUX_MAX_INPUT_BYTES`, `FLUX_TIMEOUT_S`, `FLUX_PREVIEW_MAX_SIDE` | see `config.py` | limits |
 | `COMFYUI_EXTRA_ARGS` | — | extra ComfyUI flags (compose only), e.g. `--default-device 1` on a two-GPU machine (see below) |
 | `MCP_PORT`, `MCP_HOST` | `3000`, `0.0.0.0` | from mcp-service-kit (the image sets `MCP_PORT=8300`) |
@@ -185,8 +239,24 @@ GPU 1 its default and renumbers the GPUs, so the text models (~15.6 GB) land on 
 diffusion model and VAE on GPU 0. On a single-GPU machine, leave the variable unset; the device
 nodes then pass through unchanged.
 
+The Wan video workflows follow the same rule: both 14B experts and the VAE on `gpu:1`, the
+UMT5 text encoder on the default device. Anything else using physical GPU 0 (such as Ollama)
+competes with Wan for VRAM; pin it to the other GPU or let it unload when idle.
+
 Measured on 2× RTX 3090 Ti, 1024×1024: `generate_image` with the upsampler takes ~13 s (~23 s
 with everything on one GPU); upsampler ~100 tokens/s; `quality="high"` ~67 s.
+
+Video, same machine, 832×480 × 81 frames (5 s):
+
+| Call | Time |
+|---|---|
+| `generate_video` / `animate_image` / `interpolate_video`, `quality="fast"` | ~105 s (each expert ~16 s to set up, then 2 steps of ~15 s) |
+| the same with `quality="high"` | ~15 min (20 steps of ~45 s; cfg 3.5 doubles each step) |
+| `generate_long_video`, 2 parts, one with a text `end` | ~4 min |
+| `generate_long_video`, 2 parts of 17 frames | ~40 s |
+
+ComfyUI streams the 14B experts' weights from RAM instead of keeping both in VRAM, so a video
+holds only ~5–9 GB on GPU 0 while it samples; the experts are set up again on every job.
 
 ### Without Docker (server only)
 
@@ -236,7 +306,8 @@ and header.
 
 `workflows/flux3_klein_t2i.json` and `flux3_klein_edit.json` are ComfyUI API-format graphs,
 flattened by hand from Black Forest Labs' Klein templates (MIT, in the model repo's
-`workflows/`). `workflows/nodes.yaml` maps tool parameters to node inputs and describes the
+`workflows/`). `wan22_{t2v,i2v,flf}.json` follow ComfyUI's `video_wan2_2_14B_*` templates, and
+`join_videos.json` concatenates clips (one copy of its loader chain per clip). `workflows/nodes.yaml` maps tool parameters to node inputs and describes the
 upsampler nodes and the reference-image inputs (extra references get copies of the image
 loader node, wired into the reference and upsampler nodes), so you can swap models or add a workflow without code changes. To start from
 a workflow built in the web UI, use *Export (API)* and map its node ids in `nodes.yaml`.
@@ -253,9 +324,11 @@ How the pieces fit together, with diagrams: [docs/ARCHITECTURE.md](docs/ARCHITEC
 
 Layout follows mcp-service-kit's example: `server.py` (server, auth, `main`), `service.py`
 (tool discovery, image route), `features/*/tool.py` (one tool each), `flux_service.py` and
-`comfy_client.py` (business logic, no MCP imports), `workflows.py`, `images.py`, `config.py`.
+`comfy_client.py` (business logic, no MCP imports), `workflows.py`, `images.py`,
+`video_jobs.py`, `config.py`.
 
 ## License
 
 Code: Apache License 2.0, see [LICENSE](LICENSE). FLUX 3 Image Klein weights: FLUX Kommunity License. Text encoder and
-prompt upsampler: Apache-2.0. Workflow templates: MIT (Comfy Org).
+prompt upsampler: Apache-2.0. Wan 2.2 weights and Lightning LoRAs: Apache-2.0. Workflow
+templates: MIT (Comfy Org).

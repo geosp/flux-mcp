@@ -57,11 +57,15 @@ class References:
     The first image name goes into ``loader``'s ``input``. Each further image
     gets a copy of the loader node, and every consumer input gets a link to
     it: ``{i}`` in a consumer's input name is the image's 0-based index.
+
+    ``chain`` lists nodes after the loader that are copied along with it (each
+    fed by the one before); consumers then link to the copy of the last one.
     """
     loader: str
     input: str
     consumers: list[Target]
     max: int = 10
+    chain: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -73,6 +77,8 @@ class Workflow:
     upsampler: Upsampler | None = None
     references: References | None = None
     defaults: dict[str, Any] = field(default_factory=dict)
+    # Named output nodes, e.g. {"video": "12", "poster": "14"}
+    outputs: dict[str, str] = field(default_factory=dict)
 
     def fill(
         self,
@@ -145,16 +151,25 @@ class Workflow:
         if not 1 <= len(images) <= refs.max:
             raise ValueError(f"Workflow '{self.name}' takes 1 to {refs.max} reference images")
         graph[refs.loader]["inputs"][refs.input] = images[0]
+        group = [refs.loader, *refs.chain]
         next_id = max(int(n) for n in graph if n.isdigit()) + 1
         for i, name in enumerate(images[1:], start=1):
-            loader = copy.deepcopy(graph[refs.loader])
-            loader["inputs"][refs.input] = name
-            loader.setdefault("_meta", {})["title"] = f"Reference image {i + 1}"
-            node_id = str(next_id)
-            next_id += 1
-            graph[node_id] = loader
+            copies = {}
+            for node in group:
+                copies[node] = str(next_id)
+                next_id += 1
+            for node in group:
+                clone = copy.deepcopy(graph[node])
+                for input_name, value in clone["inputs"].items():
+                    if isinstance(value, list) and value and value[0] in copies:
+                        clone["inputs"][input_name] = [copies[value[0]], *value[1:]]
+                clone.setdefault("_meta", {})["title"] = (
+                    f"{clone['_meta'].get('title') or node} ({i + 1})"
+                )
+                graph[copies[node]] = clone
+            graph[copies[refs.loader]]["inputs"][refs.input] = name
             for node, input_name in refs.consumers:
-                graph[node]["inputs"][input_name.format(i=i)] = [node_id, 0]
+                graph[node]["inputs"][input_name.format(i=i)] = [copies[group[-1]], 0]
 
 
 def _aspect(width: int | None, height: int | None) -> str:
@@ -207,10 +222,12 @@ def load_workflows(directory: Path) -> dict[str, Workflow]:
                 input=str(r["input"]),
                 consumers=[_target(t) for t in r["consumers"]],
                 max=int(r.get("max", 10)),
+                chain=[str(n) for n in r.get("chain", [])],
             )
 
         workflow = Workflow(
-            name, graph, params, upsampler, references, entry.get("defaults", {})
+            name, graph, params, upsampler, references, entry.get("defaults", {}),
+            {key: str(node) for key, node in entry.get("outputs", {}).items()},
         )
         _check(workflow)
         workflows[name] = workflow
@@ -232,7 +249,9 @@ def _check(workflow: Workflow) -> None:
     if workflow.references is not None:
         refs = workflow.references
         targets.append((refs.loader, refs.input))
+        targets += [(n, None) for n in refs.chain]
         targets += [(node, name.format(i=0)) for node, name in refs.consumers]
+    targets += [(n, None) for n in workflow.outputs.values()]
     for node, input_name in targets:
         if node not in workflow.graph:
             raise ValueError(f"Workflow '{workflow.name}': node {node} not in graph")

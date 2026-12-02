@@ -1,5 +1,5 @@
 """
-Image generation and editing on top of ComfyUI
+Image and video generation on top of ComfyUI
 
 Business logic shared by the MCP tools: validates requests, fills workflows,
 runs them and stores the results. No MCP imports.
@@ -10,19 +10,22 @@ import io
 import logging
 import random
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from math import sqrt
-from typing import Any, Literal
+from typing import Annotated, Any, AsyncIterator, Literal
 
 import httpx
 from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel, Field
 
 from .boxes import Box, layout_rows
 from .comfy_client import ComfyClient, ComfyError, ProgressCallback
 from .config import FluxConfig
-from .images import ID_PATTERN, ImageStore, StoredImage
+from .images import ID_PATTERN, ImageStore, StoredImage, StoredVideo
 from .uploads import UploadLinks
+from .video_jobs import VideoJob, VideoJobs
 from .workflows import Workflow
 
 logger = logging.getLogger(__name__)
@@ -32,6 +35,11 @@ SIZE_STEP = 16
 MAX_SEED = 2**53 - 1
 # Default edit output size, in pixels, when the caller gives none
 EDIT_DEFAULT_PIXELS = 1024 * 1024
+# Default video size (Wan 2.2's 480p), and the pixel count used for image-to-video sizes
+VIDEO_WIDTH, VIDEO_HEIGHT = 832, 480
+VIDEO_DEFAULT_FRAMES = 81
+# Wan 2.2 A14B renders 16 frames per second
+VIDEO_FPS = 16
 
 Quality = Literal["fast", "high"]
 # Workflow name suffix per quality
@@ -47,6 +55,37 @@ class GenerationResult:
     # The full caption the prompt upsampler wrote, when it ran
     caption: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class VideoResult:
+    video: StoredVideo
+    seed: int
+    width: int
+    height: int
+    frames: int
+    fps: int
+    # The video's last frame, stored as an image (to continue from it)
+    last_frame: StoredImage | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+class VideoSegment(BaseModel):
+    """One part of a long video"""
+    prompt: Annotated[
+        str,
+        Field(min_length=1, description="What happens in this part: action, motion, camera"),
+    ]
+    end: Annotated[
+        str | None,
+        Field(description="Optional last frame of this part: an image id or http(s) URL, or a "
+                          "description of it, which the server draws with FLUX from the part's "
+                          "first frame (same characters and setting). Keeps long videos on "
+                          "track. Without it the part just continues the motion."),
+    ] = None
+    length: Annotated[
+        int, Field(description="Frames, 4k+1: 81 = 5 s at 16 fps (default), 49 = 3 s")
+    ] = VIDEO_DEFAULT_FRAMES
 
 
 class FluxService:
@@ -73,6 +112,7 @@ class FluxService:
         self.downloader = downloader
         # Upload links need the HTTP routes, so the service sets this only over HTTP
         self.uploads: UploadLinks | None = None
+        self.video_jobs = VideoJobs(config.video_job_retention_s)
         # Idle unloading: models count as loaded after a job until unload_models() runs
         self._active_jobs = 0
         self._models_loaded = False
@@ -196,6 +236,290 @@ class FluxService:
             {"tool": "remove_background", "inputs": [image]},
         )
 
+    async def generate_video(
+        self,
+        prompt: str,
+        width: int = VIDEO_WIDTH,
+        height: int = VIDEO_HEIGHT,
+        length: int = VIDEO_DEFAULT_FRAMES,
+        seed: int | None = None,
+        steps: int | None = None,
+        quality: Quality = "fast",
+        negative_prompt: str | None = None,
+    ) -> VideoJob:
+        """Start a text-to-video job"""
+        return await self._start_video(
+            "video_t2v", "generate_video", prompt, [], width, height, length, seed, steps,
+            quality, negative_prompt,
+        )
+
+    async def animate_image(
+        self,
+        image: str,
+        prompt: str,
+        width: int | None = None,
+        height: int | None = None,
+        length: int = VIDEO_DEFAULT_FRAMES,
+        seed: int | None = None,
+        steps: int | None = None,
+        quality: Quality = "fast",
+        negative_prompt: str | None = None,
+    ) -> VideoJob:
+        """
+        Start an image-to-video job: the image is the first frame
+
+        Args:
+            width, height: Video size; by default the image's aspect ratio at about 480p
+        """
+        return await self._start_video(
+            "video_i2v", "animate_image", prompt, [image], width, height, length, seed, steps,
+            quality, negative_prompt,
+        )
+
+    async def interpolate_video(
+        self,
+        first_image: str,
+        last_image: str,
+        prompt: str,
+        width: int | None = None,
+        height: int | None = None,
+        length: int = VIDEO_DEFAULT_FRAMES,
+        seed: int | None = None,
+        steps: int | None = None,
+        quality: Quality = "fast",
+        negative_prompt: str | None = None,
+    ) -> VideoJob:
+        """
+        Start a job for a video that goes from ``first_image`` to ``last_image``
+
+        Args:
+            width, height: Video size; by default the first image's aspect ratio at about 480p
+        """
+        return await self._start_video(
+            "video_flf", "interpolate_video", prompt, [first_image, last_image], width, height,
+            length, seed, steps, quality, negative_prompt,
+        )
+
+    async def generate_long_video(
+        self,
+        segments: list[VideoSegment],
+        start_image: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        seed: int | None = None,
+        steps: int | None = None,
+        quality: Quality = "fast",
+        negative_prompt: str | None = None,
+    ) -> VideoJob:
+        """
+        Start a job that renders a video in parts and joins them
+
+        Each part starts from the previous part's last frame (the first from
+        ``start_image``, or from a FLUX image of the first prompt). A part with
+        an ``end`` frame runs first to last frame, so the video stays on track;
+        an ``end`` given as text is drawn with FLUX from the part's first frame.
+        """
+        limit = self.config.video_max_segments
+        if not 1 <= len(segments) <= limit:
+            raise ValueError(f"segments must hold 1 to {limit} parts")
+        for segment in segments:
+            self._check_video_request(segment.prompt, negative_prompt, segment.length)
+            if segment.end is not None and not self._is_image_ref(segment.end):
+                self._check_prompt(segment.end)
+        self._workflow("video_flf", quality)  # checks quality
+        # Inputs given as URLs are fetched once, now, so a bad one fails this call
+        start = await self._store_input(start_image) if start_image else None
+        ends = [
+            await self._store_input(s.end) if s.end and self._is_image_ref(s.end) else None
+            for s in segments
+        ]
+        if width is None or height is None:
+            width, height = (VIDEO_WIDTH, VIDEO_HEIGHT) if start is None else _fit_pixels(
+                start.width, start.height, VIDEO_WIDTH * VIDEO_HEIGHT
+            )
+        width, height = self._check_size(width, height, self.config.video_max_side)
+        seed = self._seed(seed)
+        steps = self._check_steps(steps)
+        return self.video_jobs.start(lambda on_progress: self._long_video(
+            segments, ends, start.id if start else None, width, height, seed, steps, quality,
+            negative_prompt, on_progress,
+        ))
+
+    async def _long_video(
+        self,
+        segments: list[VideoSegment],
+        ends: list[StoredImage | None],
+        frame: str | None,
+        width: int,
+        height: int,
+        seed: int,
+        steps: int | None,
+        quality: Quality,
+        negative_prompt: str | None,
+        on_progress: ProgressCallback,
+    ) -> VideoResult:
+        started = time.monotonic()
+
+        def stage(label: str) -> ProgressCallback:
+            async def report(elapsed: float, status: str) -> None:
+                await on_progress(time.monotonic() - started, f"{label}: {status}")
+            return report
+
+        count = len(segments)
+        if frame is None:
+            frame = (await self.generate(
+                segments[0].prompt, width, height, seed=seed, on_progress=stage("first frame")
+            )).images[0].id
+        keyframes, clips = [frame], []
+        for i, (segment, end) in enumerate(zip(segments, ends)):
+            label = f"part {i + 1} of {count}"
+            part_seed = (seed + i) % (MAX_SEED + 1)
+            end_id = end.id if end else None
+            if segment.end and end_id is None:
+                end_id = (await self.edit(
+                    segment.end, [frame], width, height, seed=part_seed,
+                    on_progress=stage(f"{label}, drawing its last frame"),
+                )).images[0].id
+            images = [frame, end_id] if end_id else [frame]
+            workflow, graph, metadata = await self._video_graph(
+                "video_flf" if end_id else "video_i2v", "generate_long_video", segment.prompt,
+                images, width, height, segment.length, part_seed, steps, quality,
+                negative_prompt,
+            )
+            clip = await self._run_video(graph, stage(label), metadata, workflow.outputs)
+            clips.append(clip)
+            if end_id:
+                keyframes.append(end_id)
+            # A drawn end frame is cleaner than the decoded last frame, so continue from it
+            frame = end_id or clip.last_frame.id
+        if count == 1:
+            return clips[0]
+
+        names = [
+            await self.comfy.upload(
+                clip.video.path.read_bytes(), f"flux-mcp-{random.getrandbits(64):016x}.mp4"
+            )
+            for clip in clips
+        ]
+        # Each later clip starts on the previous clip's last frame, so the join drops
+        # their first frames; the first clip keeps its own, the video's opening frame
+        frames = 1 + sum(clip.frames - 1 for clip in clips)
+        workflow = self.workflows["join_videos"]
+        graph = workflow.fill("", False, images=names, poster_frame=frames // 2)
+        graph[workflow.references.chain[-1]]["inputs"]["batch_index"] = 0
+        metadata = {
+            "tool": "generate_long_video", "seed": seed, "quality": quality,
+            "negative_prompt": negative_prompt, "width": width, "height": height,
+            "frames": frames, "fps": VIDEO_FPS, "keyframes": keyframes,
+            "segments": [
+                {"prompt": s.prompt, "end": s.end, "length": s.length, "video": c.video.id}
+                for s, c in zip(segments, clips)
+            ],
+        }
+        return await self._run_video(graph, stage("joining the parts"), metadata,
+                                     workflow.outputs)
+
+    async def _start_video(
+        self,
+        workflow_name: str,
+        tool: str,
+        prompt: str,
+        images: list[str],
+        width: int | None,
+        height: int | None,
+        length: int,
+        seed: int | None,
+        steps: int | None,
+        quality: Quality,
+        negative_prompt: str | None,
+    ) -> VideoJob:
+        """Check the request and upload its images now, then render in the background"""
+        workflow, graph, metadata = await self._video_graph(
+            workflow_name, tool, prompt, images, width, height, length, seed, steps, quality,
+            negative_prompt,
+        )
+        return self.video_jobs.start(
+            lambda on_progress: self._run_video(graph, on_progress, metadata, workflow.outputs)
+        )
+
+    async def _video_graph(
+        self,
+        workflow_name: str,
+        tool: str,
+        prompt: str,
+        images: list[str],
+        width: int | None,
+        height: int | None,
+        length: int,
+        seed: int | None,
+        steps: int | None,
+        quality: Quality,
+        negative_prompt: str | None,
+    ) -> tuple[Workflow, dict[str, Any], dict[str, Any]]:
+        """Check a video request, upload its frames and fill its workflow"""
+        self._check_video_request(prompt, negative_prompt, length)
+        workflow = self._workflow(workflow_name, quality)
+        data = [await self.load_input(image) for image in images]
+        if width is None or height is None:
+            width, height = (VIDEO_WIDTH, VIDEO_HEIGHT) if not data else _fit_pixels(
+                *_image_size(data[0]), VIDEO_WIDTH * VIDEO_HEIGHT
+            )
+        width, height = self._check_size(width, height, self.config.video_max_side)
+        names = [
+            await self.comfy.upload(d, f"flux-mcp-{random.getrandbits(64):016x}.png") for d in data
+        ]
+        seed = self._seed(seed)
+        steps = self._check_steps(steps)
+        graph = workflow.fill(
+            prompt,
+            enhance_prompt=False,
+            negative_prompt=negative_prompt,
+            width=width,
+            height=height,
+            length=length,
+            seed=seed,
+            steps=steps,
+            split=max(1, steps // 2) if steps else None,
+            poster_frame=length // 2,
+            start_image=names[0] if names else None,
+            end_image=names[1] if len(names) > 1 else None,
+        )
+        metadata = {
+            "tool": tool, "prompt": prompt, "negative_prompt": negative_prompt, "seed": seed,
+            "quality": quality, "width": width, "height": height, "frames": length,
+            "fps": VIDEO_FPS, "inputs": images or None,
+        }
+        return workflow, graph, metadata
+
+    def _check_video_request(
+        self, prompt: str, negative_prompt: str | None, length: int
+    ) -> None:
+        self._check_prompt(prompt)
+        if negative_prompt is not None and len(negative_prompt) > self.config.max_prompt_chars:
+            raise ValueError(
+                f"negative_prompt is longer than {self.config.max_prompt_chars} characters"
+            )
+        max_frames = self.config.video_max_frames
+        if not 5 <= length <= max_frames or length % 4 != 1:
+            raise ValueError(
+                f"length must be 4k+1 frames between 5 and {max_frames} "
+                f"(e.g. 81 for 5 s at {VIDEO_FPS} fps)"
+            )
+
+    def _is_image_ref(self, value: str) -> bool:
+        """Whether a string names an image (id or URL) rather than describing one"""
+        value = value.strip()
+        return self._own_image_id(value) is not None or value.startswith(("http://", "https://"))
+
+    async def _store_input(self, image: str) -> StoredImage:
+        """An input image as a stored image: own ids as they are, URLs downloaded and stored"""
+        image_id = self._own_image_id(image)
+        stored = self.store.get(image_id) if image_id else None
+        if stored is None:
+            stored = self.store.save(await self.load_input(image),
+                                     {"tool": "input", "url": image.strip()})
+        return stored
+
     async def get_image(self, image: str | None = None) -> tuple[StoredImage, dict[str, Any]]:
         """
         A stored image and its metadata; the most recent one when ``image`` is None
@@ -299,26 +623,76 @@ class FluxService:
         metadata: dict[str, Any],
     ) -> GenerationResult:
         """Submit a graph, wait for it, and store its images with metadata"""
+        async with self._job():
+            output = await self.comfy.wait(
+                await self.comfy.submit(graph), self.config.timeout_s, on_progress
+            )
+            self._models_loaded = True
+            caption = output.texts[0].strip() if output.texts else None
+            metadata = _finish_metadata(metadata, graph)
+            if caption:
+                metadata["caption"] = caption
+            images = [self.store.save(await self.comfy.fetch(o), metadata) for o in output.images]
+        return GenerationResult(
+            images, metadata.get("seed"), images[0].width, images[0].height, caption, metadata
+        )
+
+    async def _run_video(
+        self,
+        graph: dict[str, Any],
+        on_progress: ProgressCallback | None,
+        metadata: dict[str, Any],
+        outputs: dict[str, str],
+    ) -> VideoResult:
+        """
+        Submit a video graph, wait for it, and store the video with its poster
+        frame, and its last frame as an image
+
+        Args:
+            outputs: The workflow's output nodes: "video", "poster", "last_frame"
+        """
+        async with self._job():
+            output = await self.comfy.wait(
+                await self.comfy.submit(graph), self.config.video_timeout_s, on_progress
+            )
+            self._models_loaded = True
+            found = {o.node: o for o in [*output.videos, *output.images]}
+            if outputs["video"] not in found or outputs["poster"] not in found:
+                raise ComfyError("ComfyUI finished the video job without a video and poster")
+            video_out = found[outputs["video"]]
+            metadata = _finish_metadata(metadata, graph)
+            # ComfyUI reports what it actually wrote
+            for key, reported in (("frames", "frame_count"), ("width", "width"),
+                                  ("height", "height")):
+                metadata[key] = video_out.info.get(reported) or metadata[key]
+            last_frame = None
+            if outputs.get("last_frame") in found:
+                last_frame = self.store.save(
+                    await self.comfy.fetch(found[outputs["last_frame"]]),
+                    {**metadata, "frame": "last frame of a video"},
+                )
+                metadata["last_frame"] = last_frame.id
+            video = self.store.save_video(
+                await self.comfy.fetch(video_out),
+                await self.comfy.fetch(found[outputs["poster"]]),
+                metadata["width"], metadata["height"], metadata,
+            )
+        return VideoResult(
+            video, metadata["seed"], video.width, video.height, metadata["frames"],
+            metadata["fps"], last_frame, metadata,
+        )
+
+    @asynccontextmanager
+    async def _job(self) -> AsyncIterator[None]:
+        """Count a running ComfyUI job; the idle-unload timer starts when the last one ends"""
         self._active_jobs += 1
         self._cancel_unload()
         try:
-            prompt_id = await self.comfy.submit(graph)
-            output = await self.comfy.wait(prompt_id, self.config.timeout_s, on_progress)
-            self._models_loaded = True
-            caption = output.texts[0].strip() if output.texts else None
-            metadata = {k: v for k, v in metadata.items() if v is not None}
-            metadata.update(_graph_settings(graph))
-            if caption:
-                metadata["caption"] = caption
-            metadata["created"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-            images = [self.store.save(await self.comfy.fetch(o), metadata) for o in output.images]
+            yield
         finally:
             self._active_jobs -= 1
             if self._active_jobs == 0:
                 self._schedule_unload()
-        return GenerationResult(
-            images, metadata.get("seed"), images[0].width, images[0].height, caption, metadata
-        )
 
     def _schedule_unload(self) -> None:
         delay = self.config.idle_unload_s
@@ -357,8 +731,8 @@ class FluxService:
         if not 1 <= count <= self.config.max_count:
             raise ValueError(f"count must be between 1 and {self.config.max_count}")
 
-    def _check_size(self, width: int, height: int) -> tuple[int, int]:
-        lo, hi = self.config.min_side, self.config.max_side
+    def _check_size(self, width: int, height: int, hi: int | None = None) -> tuple[int, int]:
+        lo, hi = self.config.min_side, hi or self.config.max_side
         for name, value in (("width", width), ("height", height)):
             if not lo <= value <= hi:
                 raise ValueError(f"{name} must be between {lo} and {hi}")
@@ -379,14 +753,23 @@ class FluxService:
         return seed
 
 
+def _finish_metadata(metadata: dict[str, Any], graph: dict[str, Any]) -> dict[str, Any]:
+    """The caller's metadata without empty values, plus graph settings and a timestamp"""
+    metadata = {k: v for k, v in metadata.items() if v is not None}
+    metadata.update(_graph_settings(graph))
+    metadata["created"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return metadata
+
+
 def _graph_settings(graph: dict[str, Any]) -> dict[str, Any]:
     """Model and sampler settings worth recording, read from the filled graph"""
     settings = {}
     for node in graph.values():
         inputs = node.get("inputs", {})
         if node.get("class_type") == "UNETLoader":
-            settings["model"] = inputs.get("unet_name")
-        elif node.get("class_type") == "KSampler":
+            # Wan has two experts; the first loader (the high-noise one) names the model
+            settings.setdefault("model", inputs.get("unet_name"))
+        elif node.get("class_type") in ("KSampler", "KSamplerAdvanced"):
             settings["steps"] = inputs.get("steps")
             settings["cfg"] = inputs.get("cfg")
     return settings

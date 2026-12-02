@@ -1,8 +1,9 @@
 """
-Shared helpers for the image tools: progress reporting, error mapping and
-turning a GenerationResult into MCP content
+Shared helpers for the image and video tools: progress reporting, error
+mapping and turning a GenerationResult or VideoResult into MCP content
 """
 
+import asyncio
 from contextlib import contextmanager
 from typing import Any, Iterator
 
@@ -12,8 +13,12 @@ from fastmcp.tools import ToolResult
 from fastmcp.utilities.types import Image
 
 from .comfy_client import ComfyError, ProgressCallback
-from .flux_service import FluxService, GenerationResult
+from .flux_service import FluxService, GenerationResult, VideoResult
 from .images import StoredImage
+from .video_jobs import VideoJob
+
+# How often a waiting video tool reports the job's progress to the client
+VIDEO_PROGRESS_INTERVAL_S = 2.0
 
 
 def progress_reporter(ctx: Context, timeout: float) -> ProgressCallback:
@@ -73,4 +78,69 @@ def stored_image_result(
             "height": image.height,
             "metadata": metadata,
         },
+    )
+
+
+async def video_job_result(
+    flux: FluxService, job: VideoJob, wait_s: float, ctx: Context
+) -> ToolResult:
+    """
+    Wait up to ``wait_s`` for a video job, reporting progress, then return the
+    video, or the job id to pass to check_video if it is still running
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + wait_s
+    while not await flux.video_jobs.wait(
+        job, min(VIDEO_PROGRESS_INTERVAL_S, max(deadline - loop.time(), 0))
+    ):
+        if loop.time() >= deadline:
+            return _job_status(job)
+        await ctx.report_progress(job.elapsed_s, total=flux.config.video_timeout_s,
+                                  message=job.status)
+    with tool_errors():
+        return _video_result(flux, job.result())
+
+
+def _job_status(job: VideoJob) -> ToolResult:
+    text = (
+        f"Video job {job.job_id} is still running ({job.status}, {job.elapsed_s:.0f} s so far). "
+        f"Videos take a few minutes: call check_video with job_id {job.job_id} and wait_s=50 "
+        "until it returns the video."
+    )
+    return ToolResult(
+        content=text,
+        structured_content={"job_id": job.job_id, "status": job.status,
+                            "elapsed_s": round(job.elapsed_s)},
+    )
+
+
+def _video_result(flux: FluxService, result: VideoResult) -> ToolResult:
+    video, last = result.video, result.last_frame
+    lines = [
+        f"Generated a {result.width}x{result.height} video, {result.frames} frames at "
+        f"{result.fps} fps ({result.frames / result.fps:.1f} s), seed {result.seed}. "
+        f"MP4: {video.url} (id {video.id}). The image below is a frame from the middle."
+    ]
+    if last is not None:
+        lines.append(f"Last frame: image id {last.id} (pass it to animate_image to continue).")
+    segments = result.metadata.get("segments")
+    if segments:
+        lines.append(f"Joined from {len(segments)} parts; keyframes (image ids): "
+                     f"{', '.join(result.metadata.get('keyframes', []))}.")
+    structured = {
+        "status": "done",
+        "seed": result.seed,
+        "width": result.width,
+        "height": result.height,
+        "frames": result.frames,
+        "fps": result.fps,
+        "video": {"id": video.id, "url": video.url},
+        "last_frame": {"id": last.id, "url": last.url} if last is not None else None,
+    }
+    if segments:
+        structured["segments"] = segments
+        structured["keyframes"] = result.metadata.get("keyframes", [])
+    return ToolResult(
+        content=[" ".join(lines), Image(data=flux.store.video_poster(video), format="jpeg")],
+        structured_content=structured,
     )

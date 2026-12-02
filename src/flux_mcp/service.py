@@ -2,9 +2,9 @@
 MCP service for flux-mcp
 
 Builds the ComfyUI client, workflows and image store, registers the tools
-from features/*/tool.py, serves stored images at /images/<id>.png and, over
-HTTP, accepts uploads through short-lived links at /upload/<token> (POST, or
-GET for a browser form).
+from features/*/tool.py, serves stored images at /images/<id>.png and videos
+at /videos/<id>.mp4 and, over HTTP, accepts uploads through short-lived links
+at /upload/<token> (POST, or GET for a browser form).
 """
 
 import importlib
@@ -108,6 +108,13 @@ class FluxMCPService(BaseService):
             if path is None:
                 return PlainTextResponse("Not found", status_code=404)
             return FileResponse(path, media_type="image/png")
+
+        @mcp.custom_route("/videos/{name}", methods=["GET"], include_in_schema=False)
+        async def get_video(request: Request) -> Response:
+            path = store.video_path_for(request.path_params["name"].removesuffix(".mp4"))
+            if path is None:
+                return PlainTextResponse("Not found", status_code=404)
+            return FileResponse(path, media_type="video/mp4")
 
         if self.flux.uploads is not None:
             self._register_upload_routes(mcp)

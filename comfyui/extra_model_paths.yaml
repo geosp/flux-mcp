@@ -9,6 +9,7 @@ shared:
     text_encoders
     clip
   vae: vae
+  loras: loras
   checkpoints: checkpoints
   upscale_models: upscale_models
   background_removal: background_removal

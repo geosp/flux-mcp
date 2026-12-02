@@ -89,3 +89,76 @@ remove_background:
   params:
     image: [["1", "image"]]
 
+
+# Wan 2.2 A14B video (ComfyUI's video_wan2_2_14B_{t2v,i2v,flf2v} templates, flattened by hand).
+# Two experts: the high-noise model samples steps 0..split, the low-noise model split..steps.
+# quality="fast" uses the 4-step Lightning (lightx2v) LoRAs at CFG 1; quality="high" turns
+# them off (strength 0 makes ComfyUI skip the LoRA) and runs 20 steps at CFG 3.5, as the
+# templates do. Both experts and the VAE sit on gpu:1, like FLUX; ComfyUI swaps the experts
+# through system RAM. outputs: node 14 saves a poster frame (the preview) and node 25 the last
+# frame (stored as an image, so a clip can be continued from it).
+video_t2v: &video_t2v
+  file: wan22_t2v.json
+  outputs: &video_outputs {video: "12", poster: "14", last_frame: "25"}
+  params: &video_params
+    prompt:          [["5", "text"]]
+    negative_prompt: [["6", "text"]]
+    width:           [["7", "width"]]
+    height:          [["7", "height"]]
+    length:          [["7", "length"]]
+    seed:            [["8", "noise_seed"]]
+    steps:           [["8", "steps"], ["9", "steps"]]
+    split:           [["8", "end_at_step"], ["9", "start_at_step"]]
+    cfg:             [["8", "cfg"], ["9", "cfg"]]
+    shift:           [["20", "shift"], ["21", "shift"]]
+    lora_strength:   [["18", "strength_model"], ["19", "strength_model"]]
+    fps:             [["11", "fps"]]
+    poster_frame:    [["13", "batch_index"]]
+
+video_t2v_hq:
+  <<: *video_t2v
+  defaults: &video_base
+    lora_strength: 0.0
+    steps: 20
+    split: 10
+    cfg: 3.5
+    shift: 8.0
+
+video_i2v: &video_i2v
+  file: wan22_i2v.json
+  outputs: *video_outputs
+  params:
+    <<: *video_params
+    start_image: [["22", "image"]]
+
+video_i2v_hq:
+  <<: *video_i2v
+  defaults: *video_base
+
+video_flf: &video_flf
+  file: wan22_flf.json
+  outputs: *video_outputs
+  params:
+    <<: *video_params
+    start_image: [["22", "image"]]
+    end_image:   [["23", "image"]]
+
+video_flf_hq:
+  <<: *video_flf
+  defaults: *video_base
+
+# Joins clips into one video (generate_long_video). Each clip gets a copy of the chain
+# LoadVideo -> GetVideoComponents -> ImageFromBatch, which drops the clip's first frame: it
+# repeats the previous clip's last frame (for the first clip it is the start image, 1/16 s).
+# CreateVideo takes the frame rate from the first clip.
+join_videos:
+  file: join_videos.json
+  references:
+    loader: "1"
+    input: file
+    chain: ["2", "3"]
+    consumers: [["4", "images.image{i}"]]
+    max: 50
+  outputs: {video: "6", poster: "8", last_frame: "10"}
+  params:
+    poster_frame: [["7", "batch_index"]]

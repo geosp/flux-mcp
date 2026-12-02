@@ -85,6 +85,33 @@ class FluxConfig(BaseSettings):
         gt=0,
         description="How long one tool call waits for ComfyUI"
     )
+    video_timeout_s: float = Field(
+        default=3600.0,
+        gt=0,
+        description="How long a video job may take in ComfyUI before it is cancelled"
+    )
+    video_wait_s: float = Field(
+        default=50.0,
+        ge=0,
+        description="How long a video tool call waits before returning a job id to poll"
+    )
+    video_max_side: int = Field(default=1280, ge=256, description="Largest video width or height")
+    video_max_frames: int = Field(
+        default=121,
+        ge=5,
+        description="Most frames in one video (Wan 2.2 renders 16 frames per second)"
+    )
+    video_max_segments: int = Field(
+        default=8,
+        ge=1,
+        le=50,
+        description="Most parts generate_long_video joins into one video"
+    )
+    video_job_retention_s: float = Field(
+        default=86400.0,
+        gt=0,
+        description="How long a finished video job stays readable with check_video"
+    )
 
 
 class AppConfig(BaseModel):
