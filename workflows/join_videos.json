@@ -1,0 +1,134 @@
+{
+  "1": {
+    "class_type": "LoadVideo",
+    "_meta": {
+      "title": "Clip"
+    },
+    "inputs": {
+      "file": "clip.mp4"
+    }
+  },
+  "2": {
+    "class_type": "GetVideoComponents",
+    "_meta": {
+      "title": "Clip frames"
+    },
+    "inputs": {
+      "video": [
+        "1",
+        0
+      ]
+    }
+  },
+  "3": {
+    "class_type": "ImageFromBatch",
+    "_meta": {
+      "title": "Drop first frame (repeats the previous clip's last)"
+    },
+    "inputs": {
+      "image": [
+        "2",
+        0
+      ],
+      "batch_index": 1,
+      "length": 4096
+    }
+  },
+  "4": {
+    "class_type": "BatchImagesNode",
+    "_meta": {
+      "title": "All frames"
+    },
+    "inputs": {
+      "images.image0": [
+        "3",
+        0
+      ]
+    }
+  },
+  "5": {
+    "class_type": "CreateVideo",
+    "_meta": {
+      "title": "Create video"
+    },
+    "inputs": {
+      "images": [
+        "4",
+        0
+      ],
+      "fps": [
+        "2",
+        2
+      ]
+    }
+  },
+  "6": {
+    "class_type": "SaveVideo",
+    "_meta": {
+      "title": "Save video"
+    },
+    "inputs": {
+      "video": [
+        "5",
+        0
+      ],
+      "filename_prefix": "flux-mcp/joined",
+      "format": "mp4",
+      "format.codec": "h264"
+    }
+  },
+  "7": {
+    "class_type": "ImageFromBatch",
+    "_meta": {
+      "title": "Poster frame"
+    },
+    "inputs": {
+      "image": [
+        "4",
+        0
+      ],
+      "batch_index": 0,
+      "length": 1
+    }
+  },
+  "8": {
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "Save poster"
+    },
+    "inputs": {
+      "images": [
+        "7",
+        0
+      ],
+      "filename_prefix": "flux-mcp/joined_poster"
+    }
+  },
+  "9": {
+    "class_type": "ImageFromBatch",
+    "_meta": {
+      "title": "Last frame"
+    },
+    "inputs": {
+      "image": [
+        "4",
+        0
+      ],
+      "batch_index": -1,
+      "length": 1
+    }
+  },
+  "10": {
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "Save last frame"
+    },
+    "inputs": {
+      "images": [
+        "9",
+        0
+      ],
+      "filename_prefix": "flux-mcp/joined_last"
+    }
+  }
+}

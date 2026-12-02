@@ -9,7 +9,7 @@ from fastmcp import FastMCP
 from ...flux_service import FluxService
 from ...results import tool_errors
 
-FOLDERS = ("diffusion_models", "text_encoders", "vae")
+FOLDERS = ("diffusion_models", "text_encoders", "vae", "loras")
 
 
 def register_tool(mcp: FastMCP, flux: FluxService) -> None:

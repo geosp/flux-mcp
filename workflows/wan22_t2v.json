@@ -1,0 +1,337 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "High-noise expert"
+    },
+    "inputs": {
+      "unet_name": "wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "2": {
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "Low-noise expert"
+    },
+    "inputs": {
+      "unet_name": "wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "3": {
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "UMT5-XXL"
+    },
+    "inputs": {
+      "clip_name": "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+      "type": "wan",
+      "device": "default"
+    }
+  },
+  "4": {
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "Wan 2.1 VAE"
+    },
+    "inputs": {
+      "vae_name": "wan_2.1_vae.safetensors"
+    }
+  },
+  "5": {
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "Positive"
+    },
+    "inputs": {
+      "clip": [
+        "3",
+        0
+      ],
+      "text": ""
+    }
+  },
+  "6": {
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "Negative"
+    },
+    "inputs": {
+      "clip": [
+        "3",
+        0
+      ],
+      "text": "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走"
+    }
+  },
+  "7": {
+    "class_type": "EmptyHunyuanLatentVideo",
+    "_meta": {
+      "title": "Empty video latent"
+    },
+    "inputs": {
+      "width": 832,
+      "height": 480,
+      "length": 81,
+      "batch_size": 1
+    }
+  },
+  "8": {
+    "class_type": "KSamplerAdvanced",
+    "_meta": {
+      "title": "High-noise sampler"
+    },
+    "inputs": {
+      "model": [
+        "20",
+        0
+      ],
+      "add_noise": "enable",
+      "noise_seed": 0,
+      "latent_image": [
+        "7",
+        0
+      ],
+      "start_at_step": 0,
+      "end_at_step": 2,
+      "return_with_leftover_noise": "enable",
+      "cfg": 1.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "steps": 4,
+      "positive": [
+        "5",
+        0
+      ],
+      "negative": [
+        "6",
+        0
+      ]
+    }
+  },
+  "9": {
+    "class_type": "KSamplerAdvanced",
+    "_meta": {
+      "title": "Low-noise sampler"
+    },
+    "inputs": {
+      "model": [
+        "21",
+        0
+      ],
+      "add_noise": "disable",
+      "noise_seed": 0,
+      "latent_image": [
+        "8",
+        0
+      ],
+      "start_at_step": 2,
+      "end_at_step": 10000,
+      "return_with_leftover_noise": "disable",
+      "cfg": 1.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "steps": 4,
+      "positive": [
+        "5",
+        0
+      ],
+      "negative": [
+        "6",
+        0
+      ]
+    }
+  },
+  "10": {
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE decode"
+    },
+    "inputs": {
+      "samples": [
+        "9",
+        0
+      ],
+      "vae": [
+        "17",
+        0
+      ]
+    }
+  },
+  "11": {
+    "class_type": "CreateVideo",
+    "_meta": {
+      "title": "Create video"
+    },
+    "inputs": {
+      "images": [
+        "10",
+        0
+      ],
+      "fps": 16.0
+    }
+  },
+  "12": {
+    "class_type": "SaveVideo",
+    "_meta": {
+      "title": "Save video"
+    },
+    "inputs": {
+      "video": [
+        "11",
+        0
+      ],
+      "filename_prefix": "flux-mcp/wan22_t2v",
+      "format": "mp4",
+      "format.codec": "h264"
+    }
+  },
+  "13": {
+    "class_type": "ImageFromBatch",
+    "_meta": {
+      "title": "Poster frame"
+    },
+    "inputs": {
+      "image": [
+        "10",
+        0
+      ],
+      "batch_index": 40,
+      "length": 1
+    }
+  },
+  "14": {
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "Save poster"
+    },
+    "inputs": {
+      "images": [
+        "13",
+        0
+      ],
+      "filename_prefix": "flux-mcp/wan22_t2v_poster"
+    }
+  },
+  "15": {
+    "class_type": "SelectModelDevice",
+    "_meta": {
+      "title": "High-noise device"
+    },
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "device": "gpu:1"
+    }
+  },
+  "16": {
+    "class_type": "SelectModelDevice",
+    "_meta": {
+      "title": "Low-noise device"
+    },
+    "inputs": {
+      "model": [
+        "2",
+        0
+      ],
+      "device": "gpu:1"
+    }
+  },
+  "17": {
+    "class_type": "SelectVAEDevice",
+    "_meta": {
+      "title": "VAE device"
+    },
+    "inputs": {
+      "vae": [
+        "4",
+        0
+      ],
+      "device": "gpu:1"
+    }
+  },
+  "18": {
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": {
+      "title": "Lightning LoRA (high)"
+    },
+    "inputs": {
+      "model": [
+        "15",
+        0
+      ],
+      "lora_name": "wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors",
+      "strength_model": 1.0
+    }
+  },
+  "19": {
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": {
+      "title": "Lightning LoRA (low)"
+    },
+    "inputs": {
+      "model": [
+        "16",
+        0
+      ],
+      "lora_name": "wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors",
+      "strength_model": 1.0
+    }
+  },
+  "20": {
+    "class_type": "ModelSamplingSD3",
+    "_meta": {
+      "title": "Shift (high)"
+    },
+    "inputs": {
+      "model": [
+        "18",
+        0
+      ],
+      "shift": 5.0
+    }
+  },
+  "21": {
+    "class_type": "ModelSamplingSD3",
+    "_meta": {
+      "title": "Shift (low)"
+    },
+    "inputs": {
+      "model": [
+        "19",
+        0
+      ],
+      "shift": 5.0
+    }
+  },
+  "24": {
+    "class_type": "ImageFromBatch",
+    "_meta": {
+      "title": "Last frame"
+    },
+    "inputs": {
+      "image": [
+        "10",
+        0
+      ],
+      "batch_index": -1,
+      "length": 1
+    }
+  },
+  "25": {
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "Save last frame"
+    },
+    "inputs": {
+      "images": [
+        "24",
+        0
+      ],
+      "filename_prefix": "flux-mcp/wan22_t2v_last"
+    }
+  }
+}

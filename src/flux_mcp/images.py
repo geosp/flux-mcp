@@ -1,5 +1,5 @@
 """
-Storage for generated images
+Storage for generated images and videos
 
 Each image is saved as <id>.png under the output directory, where <id> is a
 random uuid4 hex string. The id doubles as the unguessable part of its URL.
@@ -7,6 +7,9 @@ random uuid4 hex string. The id doubles as the unguessable part of its URL.
 What produced an image (tool, prompt, upsampled caption, seed, ...) is kept in
 the PNG itself, as JSON in an iTXt chunk named "flux-mcp", so the file stays
 self-describing wherever it is copied. ComfyUI's own chunks are left in place.
+
+A video is saved as <id>.mp4 next to <id>.jpg (a poster frame, used as the
+preview) and <id>.json (the same metadata, since mp4 has no iTXt chunk).
 """
 
 import io
@@ -27,6 +30,15 @@ METADATA_KEY = "flux-mcp"
 
 @dataclass(frozen=True)
 class StoredImage:
+    id: str
+    path: Path
+    url: str
+    width: int
+    height: int
+
+
+@dataclass(frozen=True)
+class StoredVideo:
     id: str
     path: Path
     url: str
@@ -81,6 +93,35 @@ class ImageStore:
         except ValueError:
             return {}
 
+    def save_video(
+        self, data: bytes, poster: bytes, width: int, height: int,
+        metadata: dict[str, Any] | None = None,
+    ) -> StoredVideo:
+        """Store an mp4 with a poster frame (any format Pillow reads) and metadata"""
+        video_id = uuid.uuid4().hex
+        with Image.open(io.BytesIO(poster)) as img:
+            self._jpeg(img).save(self.directory / f"{video_id}.jpg", format="JPEG", quality=85)
+        (self.directory / f"{video_id}.json").write_text(
+            json.dumps(metadata or {}, ensure_ascii=False)
+        )
+        path = self.directory / f"{video_id}.mp4"
+        path.write_bytes(data)  # last, so a listed video always has its poster and metadata
+        return StoredVideo(video_id, path, self.video_url_for(video_id), width, height)
+
+    def video_path_for(self, video_id: str) -> Path | None:
+        """Path of a stored video, or None if the id is malformed or unknown"""
+        if not ID_PATTERN.match(video_id):
+            return None
+        path = self.directory / f"{video_id}.mp4"
+        return path if path.is_file() else None
+
+    def video_url_for(self, video_id: str) -> str:
+        return f"{self.public_base_url}/videos/{video_id}.mp4"
+
+    def video_poster(self, video: StoredVideo) -> bytes:
+        """The video's JPEG poster frame"""
+        return (self.directory / f"{video.id}.jpg").read_bytes()
+
     def url_for(self, image_id: str) -> str:
         return f"{self.public_base_url}/images/{image_id}.png"
 
@@ -94,17 +135,21 @@ class ImageStore:
     def preview(self, image: StoredImage) -> bytes:
         """JPEG copy no larger than preview_max_side on its longest side"""
         with Image.open(image.path) as img:
-            if img.mode in ("RGBA", "LA", "PA") or "transparency" in img.info:
-                # Show transparent areas as white instead of whatever color they hide
-                rgba = img.convert("RGBA")
-                img = Image.new("RGB", rgba.size, "white")
-                img.paste(rgba, mask=rgba.getchannel("A"))
-            else:
-                img = img.convert("RGB")
-            img.thumbnail((self.preview_max_side, self.preview_max_side))
             out = io.BytesIO()
-            img.save(out, format="JPEG", quality=85)
+            self._jpeg(img).save(out, format="JPEG", quality=85)
             return out.getvalue()
+
+    def _jpeg(self, img: Image.Image) -> Image.Image:
+        """An RGB copy no larger than preview_max_side, ready to save as JPEG"""
+        if img.mode in ("RGBA", "LA", "PA") or "transparency" in img.info:
+            # Show transparent areas as white instead of whatever color they hide
+            rgba = img.convert("RGBA")
+            img = Image.new("RGB", rgba.size, "white")
+            img.paste(rgba, mask=rgba.getchannel("A"))
+        else:
+            img = img.convert("RGB")
+        img.thumbnail((self.preview_max_side, self.preview_max_side))
+        return img
 
 
 def _with_text_chunk(png: bytes, key: str, text: str) -> bytes:

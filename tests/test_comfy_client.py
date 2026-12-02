@@ -69,3 +69,28 @@ async def test_unreachable():
         raise httpx.ConnectError("connection refused")
     with pytest.raises(ComfyError, match="unreachable"):
         await client(httpx.MockTransport(handler)).queue_length()
+
+
+async def test_video_outputs_are_split_from_images(transport):
+    comfy = client(transport)
+    video_graph = {"7": {"inputs": {"width": 64, "height": 32, "length": 49}},
+                   "12": {"class_type": "SaveVideo"}, "14": {"class_type": "SaveImage"}}
+    output = await comfy.wait(await comfy.submit(video_graph), timeout=5)
+    assert [(v.filename, v.node) for v in output.videos] == [("p1_video.mp4", "12")]
+    assert output.videos[0].info == {"frame_count": 49}
+    assert [(i.filename, i.node) for i in output.images] == [("p1_14.png", "14")]
+    assert (await comfy.fetch(output.videos[0])).endswith(b"fake video")
+
+
+async def test_video_only_history_is_not_an_error():
+    def handler(request):
+        if request.url.path == "/prompt":
+            return httpx.Response(200, json={"prompt_id": "v", "node_errors": {}})
+        return httpx.Response(200, json={"v": {
+            "outputs": {"12": {"images": [{"filename": "a.mp4", "type": "output"}],
+                               "animated": [True]}},
+            "status": {"status_str": "success"},
+        }})
+    comfy = client(httpx.MockTransport(handler))
+    output = await comfy.wait(await comfy.submit(graph()), timeout=5)
+    assert output.images == [] and [v.filename for v in output.videos] == ["a.mp4"]

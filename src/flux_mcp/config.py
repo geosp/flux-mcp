@@ -58,7 +58,22 @@ class FluxConfig(BaseSettings):
     )
     max_input_bytes: int = Field(
         default=20 * 1024 * 1024,
-        description="Largest input image accepted by edit_image"
+        description="Largest input image accepted by edit_image or an upload link"
+    )
+    upload_link_ttl_s: float = Field(
+        default=600.0,
+        gt=0,
+        description="How long an upload link from create_upload_link stays open"
+    )
+    upload_link_max_files: int = Field(
+        default=10,
+        ge=1,
+        description="Most files one upload link may accept"
+    )
+    upload_link_max_active: int = Field(
+        default=100,
+        ge=1,
+        description="Most upload links open at once"
     )
     idle_unload_s: float = Field(
         default=600.0,
@@ -69,6 +84,33 @@ class FluxConfig(BaseSettings):
         default=300.0,
         gt=0,
         description="How long one tool call waits for ComfyUI"
+    )
+    video_timeout_s: float = Field(
+        default=3600.0,
+        gt=0,
+        description="How long a video job may take in ComfyUI before it is cancelled"
+    )
+    video_wait_s: float = Field(
+        default=50.0,
+        ge=0,
+        description="How long a video tool call waits before returning a job id to poll"
+    )
+    video_max_side: int = Field(default=1280, ge=256, description="Largest video width or height")
+    video_max_frames: int = Field(
+        default=121,
+        ge=5,
+        description="Most frames in one video (Wan 2.2 renders 16 frames per second)"
+    )
+    video_max_segments: int = Field(
+        default=8,
+        ge=1,
+        le=50,
+        description="Most parts generate_long_video joins into one video"
+    )
+    video_job_retention_s: float = Field(
+        default=86400.0,
+        gt=0,
+        description="How long a finished video job stays readable with check_video"
     )
 
 

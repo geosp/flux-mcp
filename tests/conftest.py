@@ -2,7 +2,9 @@
 A fake ComfyUI served through httpx.MockTransport
 
 It accepts /prompt, reports the prompt as queued once and running once, then
-finished, and serves a solid-color PNG of the requested latent size.
+finished, and serves a solid-color PNG of the requested latent size. Graphs
+with a SaveVideo node produce a fake MP4 (reported as animated, with the
+frame count ComfyUI would report) plus a PNG per SaveImage node.
 """
 
 import io
@@ -16,6 +18,7 @@ from PIL import Image
 from flux_mcp.config import AppConfig, FluxConfig
 
 WORKFLOWS_DIR = Path(__file__).parent.parent / "workflows"
+FAKE_MP4 = b"\x00\x00\x00\x18ftypmp42 fake video"
 
 
 def png(width: int, height: int, color: str = "red", mode: str = "RGB") -> bytes:
@@ -62,6 +65,8 @@ class FakeComfy:
             self.deleted += json.loads(request.content).get("delete", [])
             return httpx.Response(200, json={})
         if path == "/view":
+            if request.url.params["filename"].endswith(".mp4"):
+                return httpx.Response(200, content=FAKE_MP4)
             prompt_id, index = request.url.params["filename"].removesuffix(".png").split("_")
             graph = self.prompts[prompt_id]
             if graph.get("5", {}).get("class_type") == "JoinImageWithAlpha":
@@ -73,6 +78,10 @@ class FakeComfy:
             name = f"upload{len(self.uploads) + 1}.png"
             self.uploads.append(name)
             data = _multipart_file(request)
+            if data.startswith(FAKE_MP4[:12]):
+                name = name.removesuffix(".png") + ".mp4"
+                self.uploads[-1] = name
+                return httpx.Response(200, json={"name": name, "subfolder": "", "type": "input"})
             with Image.open(io.BytesIO(data)) as img:
                 self.upload_sizes[name] = img.size
             return httpx.Response(200, json={"name": name, "subfolder": "", "type": "input"})
@@ -91,6 +100,8 @@ class FakeComfy:
         return httpx.Response(404)
 
     def _output_size(self, graph: dict) -> tuple[int, int]:
+        if graph.get("1", {}).get("class_type") == "LoadVideo":
+            return 832, 480
         if "7" in graph and "width" in graph["7"]["inputs"]:
             return graph["7"]["inputs"]["width"], graph["7"]["inputs"]["height"]
         width, height = self.upload_sizes[graph["1"]["inputs"]["image"]]
@@ -102,7 +113,23 @@ class FakeComfy:
             return {"outputs": {}, "status": {"status_str": "error", "completed": False, "messages": [
                 ["execution_error", {"node_type": "KSampler", "exception_message": self.fail_with}],
             ]}}
-        latent = self.prompts[prompt_id].get("7", {}).get("inputs", {})
+        graph = self.prompts[prompt_id]
+        if any(node.get("class_type") == "SaveVideo" for node in graph.values()):
+            outputs = {}
+            for node_id, node in graph.items():
+                if node.get("class_type") == "SaveVideo":
+                    outputs[node_id] = {"animated": [True], "images": [{
+                        "filename": f"{prompt_id}_video.mp4", "subfolder": "flux-mcp",
+                        "type": "output", "metadata": {"frame_count": self._frames(graph)},
+                    }]}
+                elif node.get("class_type") == "SaveImage":
+                    outputs[node_id] = {"images": [{
+                        "filename": f"{prompt_id}_{node_id}.png", "subfolder": "flux-mcp",
+                        "type": "output",
+                    }]}
+            return {"outputs": outputs,
+                    "status": {"status_str": "success", "completed": True, "messages": []}}
+        latent = graph.get("7", {}).get("inputs", {})
         count = latent.get("batch_size", 1)
         images = [{"filename": f"{prompt_id}_{i}.png", "subfolder": "flux-mcp", "type": "output"}
                   for i in range(count)]
@@ -111,6 +138,15 @@ class FakeComfy:
             outputs["22"] = {"text": ["A detailed upsampled caption."]}
         return {"outputs": outputs,
                 "status": {"status_str": "success", "completed": True, "messages": []}}
+
+
+    def _frames(self, graph: dict) -> int:
+        """Frames a Wan graph renders, or a join of 81-frame clips trimmed by ImageFromBatch"""
+        if graph.get("1", {}).get("class_type") == "LoadVideo":
+            return sum(81 - node["inputs"]["batch_index"] for node in graph.values()
+                       if node.get("class_type") == "ImageFromBatch"
+                       and node["inputs"]["length"] > 1)
+        return graph["7"]["inputs"]["length"]
 
 
 def _multipart_file(request: httpx.Request) -> bytes:
