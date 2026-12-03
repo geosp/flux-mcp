@@ -34,8 +34,8 @@ CLI and configuration.
 | `regenerate_segment(video, part, prompt?, end?, ripple=false, seed?)` | Re-render one part of a long video and rejoin it into a new video. By default the part renders toward the next part's first frame, so the other clips are reused; `ripple=true` re-renders the later parts too |
 | `get_video_frame(video, frame? \| seconds?)` | Any frame of a stored video as an image id (`frame=-1` is the last) |
 | `video_contact_sheet(video, every_s=1, columns?)` | A labeled grid of frames, every `every_s` seconds plus the last, for reviewing a video without downloading it |
-| `join_videos(clips, seamless=true, crf?)` | Join stored videos or frame ranges of them (`{video, start?, end?}`) into one MP4; `seamless` drops each later clip's first frame, which repeats the previous clip's last |
-| `finish_video(video, upscale?, fps?, crf?)` | Post-process a video into a new one: Real-ESRGAN `upscale` 2× or 4× per frame, FILM frame interpolation to a multiple of its frame rate (`fps=32` or `48` from Wan's 16), H.264 quality (`crf`) |
+| `join_videos(clips, seamless=true, crf?)` | Join stored videos or frame ranges of them (`{video, start?, end?}`) into one MP4; `seamless` drops each later clip's first frame, which repeats the previous clip's last; joins that aren't seamless are recorded as hard cuts |
+| `finish_video(video, upscale?, fps?, crf?, cuts?)` | Post-process a video into a new one: Real-ESRGAN `upscale` 2× or 4× per frame, FILM frame interpolation to a multiple of its frame rate (`fps=32` or `48` from Wan's 16), H.264 quality (`crf`). Interpolation doesn't blend across hard cuts (`cuts`, default: the ones `join_videos` recorded) |
 | `check_video(job_id, wait_s=50)` | The result of a video job: the MP4, or its progress with the step and time left |
 | `cancel_video(job_id)` | Stop a video job: its ComfyUI prompt is interrupted, and a long video renders no further parts |
 
@@ -147,6 +147,10 @@ Working on a long video stays on the server:
 - **Review and splice.** `video_contact_sheet` shows the frames; `get_video_frame` takes one as
   an image id (a new start or anchor frame); `join_videos` cuts and joins clips.
 - **Finish.** `finish_video` upscales, interpolates to 32/48 fps and re-encodes the final cut.
+  `join_videos` records where one shot cuts to another (every join with `seamless=false`, a
+  seamless join from a trimmed clip), and interpolation holds the last frame before each cut
+  instead of blending the two shots. n frames always become `(n - 1) × multiplier + 1`; pass
+  `cuts` for a video joined elsewhere.
   Frames are read by flux-mcp itself (PyAV), so frame grabs and contact sheets don't queue
   behind a render in ComfyUI.
 

@@ -27,7 +27,9 @@ def register_tool(mcp: FastMCP, flux: FluxService) -> None:
             bool,
             Field(description="Each clip continues from the previous clip's last frame (long "
                               "video parts, animate_image from a last_frame): drop the "
-                              "repeated frame. Set false for unrelated clips."),
+                              "repeated frame. Set false for unrelated clips: each join is "
+                              "then recorded as a hard cut, which finish_video won't "
+                              "interpolate across."),
         ] = True,
         crf: Crf = None,
     ) -> ToolResult:

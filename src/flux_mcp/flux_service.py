@@ -28,7 +28,7 @@ from .long_video import LongVideoPlan, Part, plan_from_metadata
 from .uploads import UploadLinks
 from .video_files import VideoInfo, contact_sheet, probe, read_frames
 from .video_jobs import VideoJob, VideoJobs
-from .workflows import Workflow
+from .workflows import Workflow, hold_at_cuts
 
 logger = logging.getLogger(__name__)
 
@@ -602,6 +602,10 @@ class FluxService:
                 long-video parts and clips started from a last_frame do), so their
                 first frame is dropped unless a clip gives its own start
             crf: H.264 quality of the result (lower is better)
+
+        The result records its hard cuts (the frames where a new shot starts), so
+        finish_video doesn't interpolate across them: every join when not seamless,
+        a seamless join where a clip is trimmed, and the clips' own cuts.
         """
         if not 1 <= len(clips) <= self.workflows["join_videos"].references.max:
             raise ValueError(
@@ -631,9 +635,25 @@ class FluxService:
             "tool": "join_videos", "width": infos[0].width, "height": infos[0].height,
             "frames": frames, "fps": infos[0].fps, "crf": crf,
             "clips": [{"video": v, "start": s, "end": e} for v, s, e in resolved],
+            "cuts": self._join_cuts(resolved, infos, seamless),
         }
         return self._start_job("graph", {"graph": graph, "metadata": metadata,
                                          "outputs": workflow.outputs})
+
+    def _join_cuts(
+        self, clips: list[tuple[str, int, int]], infos: list[VideoInfo], seamless: bool
+    ) -> list[int]:
+        """Frames of a join that start a new shot"""
+        cuts, offset = [], 0
+        for i, (video_id, start, end) in enumerate(clips):
+            # A seamless join continues only from the previous clip's very last frame
+            run_on = (seamless and start <= 1 and i > 0
+                      and clips[i - 1][2] == infos[i - 1].frames - 1)
+            if i > 0 and not run_on:
+                cuts.append(offset)
+            cuts += [offset + c - start for c in self._stored_cuts(video_id) if start < c <= end]
+            offset += end - start + 1
+        return cuts
 
     async def _join_graph(
         self, clips: list[tuple[str, int, int]], crf: float | None = None
@@ -660,6 +680,7 @@ class FluxService:
         upscale: int | None = None,
         fps: int | None = None,
         crf: float | None = None,
+        cuts: list[int] | None = None,
     ) -> VideoJob:
         """
         Start a job that post-processes a stored video into a new one
@@ -669,6 +690,9 @@ class FluxService:
             fps: A multiple of the video's frame rate: add frames in between with a
                 frame interpolation model (FILM), keeping the duration
             crf: H.264 quality of the result (lower is better)
+            cuts: Frames that start a new shot; interpolation holds the frame before
+                each instead of blending across it. Default: the cuts join_videos
+                recorded ([] for none)
         """
         if upscale is None and fps is None and crf is None:
             raise ValueError("Give upscale, fps or crf")
@@ -691,10 +715,18 @@ class FluxService:
                                  "each pair")
             if multiplier > 16:
                 raise ValueError("fps can be at most 16 times the video's frame rate")
+        if cuts is None:
+            cuts = self._stored_cuts(video_id)
+        elif any(not 1 <= c < info.frames for c in cuts):
+            raise ValueError(f"cuts must be frames 1 to {info.frames - 1} (a cut is the first "
+                             "frame of a new shot)")
+        cuts = sorted(set(cuts))
         frames = (info.frames - 1) * multiplier + 1
         # Float frames in ComfyUI: the 4x upscale of every frame, then the interpolated set
+        # (copied twice more when held at cuts: the shots, then the shots joined)
+        held = multiplier > 1 and bool(cuts)
         buffer = max(info.frames * 16 * info.width * info.height if upscale else 0,
-                     frames * width * height) * 3 * 4
+                     frames * width * height * (3 if held else 1)) * 3 * 4
         if buffer > self.config.video_finish_max_gib * 1024**3:
             raise ValueError(
                 f"Finishing this video needs about {buffer / 1024**3:.0f} GiB in ComfyUI, more "
@@ -711,11 +743,15 @@ class FluxService:
             multiplier=max(multiplier, 2), fps=info.fps * multiplier,
             poster_frame=frames // 2, **encoding,
         )
+        if held:
+            hold_at_cuts(graph, workflow.stages["interpolate"].output, info.frames, cuts,
+                         multiplier)
         source = self.store.video_metadata(video_id)
         metadata = {
             "tool": "finish_video", "source": video_id, "upscale": upscale, "crf": crf,
             "width": width, "height": height, "frames": frames, "fps": info.fps * multiplier,
             "seed": source.get("seed"), "prompt": source.get("prompt"),
+            "cuts": [c * multiplier for c in cuts],
         }
         return self._start_job("graph", {"graph": graph, "metadata": metadata,
                                          "outputs": workflow.outputs})
@@ -906,6 +942,10 @@ class FluxService:
         if not last or self.store.path_for(last) is None:
             raise ValueError(f"Clip {video_id} has no stored last frame")
         return last
+
+    def _stored_cuts(self, video_id: str) -> list[int]:
+        """The hard cuts recorded with a video (join_videos, finish_video)"""
+        return list(self.store.video_metadata(video_id).get("cuts") or [])
 
     def _check_join_frames(self, frames: int) -> None:
         limit = self.config.video_max_join_frames

@@ -29,6 +29,13 @@ def register_tool(mcp: FastMCP, flux: FluxService) -> None:
                               "and the duration stays the same."),
         ] = None,
         crf: Crf = None,
+        cuts: Annotated[
+            list[int] | None,
+            Field(description="Frames where a new shot starts (hard cuts). fps doesn't blend "
+                              "across them: the in-between frames repeat the frame before the "
+                              "cut. Default: the cuts join_videos recorded; pass them for a "
+                              "video joined elsewhere, or [] to blend across every frame."),
+        ] = None,
     ) -> ToolResult:
         """
         Post-process a finished video on the server: upscale, smoother motion, encode quality
@@ -36,7 +43,11 @@ def register_tool(mcp: FastMCP, flux: FluxService) -> None:
         Makes a new video and leaves the original as it is. Do it last, on the final cut:
         it takes about as long as rendering a part, longer with upscale=4. Returns a
         job_id for check_video if it takes longer than about a minute.
+
+        With fps, a video of n frames becomes (n - 1) * fps / source_fps + 1 frames, cuts
+        or not.
         """
         with tool_errors():
-            job = await flux.finish_video(video, upscale=upscale, fps=fps, crf=crf)
+            job = await flux.finish_video(video, upscale=upscale, fps=fps, crf=crf,
+                                           cuts=cuts)
         return await video_job_result(flux, job, flux.config.video_wait_s, ctx)

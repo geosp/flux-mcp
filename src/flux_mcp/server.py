@@ -65,8 +65,9 @@ Wan 2.2.
   it; ripple=true also re-renders the parts after it. video_contact_sheet shows a grid of frames
   to review continuity; get_video_frame takes any frame as an image id (a new start or end
   frame); join_videos splices clips or frame ranges; finish_video upscales, raises the frame
-  rate (32 or 48 fps) or re-encodes the final cut. Do all of this on the server, never by
-  downloading and re-uploading video.
+  rate (32 or 48 fps) or re-encodes the final cut; it never blends across the cuts of a
+  seamless=false join. Do all of this on the server, never by downloading and re-uploading
+  video.
 - cancel_video stops a job (a long video stops before its next part). Video jobs survive a
   server restart: check_video picks them up again. Its progress says how long is left; poll at
   about that pace.
