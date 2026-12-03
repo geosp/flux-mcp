@@ -184,7 +184,9 @@
       ],
       "filename_prefix": "flux-mcp/wan22_t2v",
       "format": "mp4",
-      "format.codec": "h264"
+      "format.codec": "h264",
+      "format.codec.encoding": "auto",
+      "format.codec.encoding.crf": 18.0
     }
   },
   "13": {

@@ -112,6 +112,30 @@ class FluxConfig(BaseSettings):
         gt=0,
         description="How long a finished video job stays readable with check_video"
     )
+    video_crf: float | None = Field(
+        default=None,
+        ge=0,
+        le=51,
+        description="H.264 CRF for every saved video (lower is better and larger); unset "
+                    "keeps ComfyUI's default encoding"
+    )
+    video_interp_model: str = Field(
+        default="film_net_fp16.safetensors",
+        description="Frame interpolation model finish_video uses (ComfyUI models/"
+                    "frame_interpolation; FILM or RIFE)"
+    )
+    video_max_join_frames: int = Field(
+        default=2400,
+        ge=5,
+        description="Most frames join_videos and long videos may join (ComfyUI holds them all "
+                    "in memory)"
+    )
+    video_finish_max_gib: float = Field(
+        default=48.0,
+        gt=0,
+        description="Largest frame buffer finish_video may build in ComfyUI, in GiB (the 4x "
+                    "upscale and interpolated frames of the whole video)"
+    )
 
 
 class AppConfig(BaseModel):

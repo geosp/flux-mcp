@@ -30,8 +30,14 @@ CLI and configuration.
 | `generate_video(prompt, width=832, height=480, length=81, seed?, steps?, quality="fast", negative_prompt?)` | Text to video with Wan 2.2 A14B. `length` is in frames (4k+1, 16 fps: 81 = 5 s). `quality="high"` runs the full 20 steps instead of the 4-step Lightning LoRAs |
 | `animate_image(image, prompt, width?, height?, length=81, …)` | Image to video: the image (an id or URL, e.g. a `generate_image` result) is the first frame. Keeps its aspect ratio at about 480p unless a size is given |
 | `interpolate_video(first_image, last_image, prompt, …)` | A video that goes from the first frame to the last |
-| `generate_long_video(segments, start_image?, width?, height?, seed?, steps?, quality="fast", negative_prompt?)` | A video longer than one clip, in one call. `segments` is a list of `{prompt, end?, length=81}` parts (up to 8). Each part continues from the previous one's last frame; a part with `end` (an image id/URL, or a description that FLUX draws from the part's first frame) renders first→last frame toward it. The parts are joined into one MP4 |
-| `check_video(job_id, wait_s=50)` | The result of a video job: the MP4 or its progress |
+| `generate_long_video(segments, start_image?, width?, height?, seed?, steps?, quality="fast", negative_prompt?, keyframes_only=false)` | A video longer than one clip, in one call. `segments` is a list of `{prompt, end?, length=81}` parts (up to 8). Each part continues from the previous one's last frame; a part with `end` (an image id/URL, or a description that FLUX draws from the part's first frame and the video's first frame) renders first→last frame toward it. The parts are joined into one MP4. `keyframes_only=true` only draws the keyframes, for approval |
+| `regenerate_segment(video, part, prompt?, end?, ripple=false, seed?)` | Re-render one part of a long video and rejoin it into a new video. By default the part renders toward the next part's first frame, so the other clips are reused; `ripple=true` re-renders the later parts too |
+| `get_video_frame(video, frame? \| seconds?)` | Any frame of a stored video as an image id (`frame=-1` is the last) |
+| `video_contact_sheet(video, every_s=1, columns?)` | A labeled grid of frames, every `every_s` seconds plus the last, for reviewing a video without downloading it |
+| `join_videos(clips, seamless=true, crf?)` | Join stored videos or frame ranges of them (`{video, start?, end?}`) into one MP4; `seamless` drops each later clip's first frame, which repeats the previous clip's last |
+| `finish_video(video, upscale?, fps?, crf?)` | Post-process a video into a new one: Real-ESRGAN `upscale` 2× or 4× per frame, FILM frame interpolation to a multiple of its frame rate (`fps=32` or `48` from Wan's 16), H.264 quality (`crf`) |
+| `check_video(job_id, wait_s=50)` | The result of a video job: the MP4, or its progress with the step and time left |
+| `cancel_video(job_id)` | Stop a video job: its ComfyUI prompt is interrupted, and a long video renders no further parts |
 
 Each image result contains a text block with the seed and full-resolution URL
 (`<FLUX_PUBLIC_BASE_URL>/images/<id>.png`), one JPEG preview (longest side ≤ 1024 px) per image,
@@ -99,24 +105,50 @@ finished video result has the MP4 URL (`<FLUX_PUBLIC_BASE_URL>/videos/<id>.mp4`)
 from the middle as a preview, and `{seed, width, height, frames, fps, video: {id, url}}`. The
 MP4 is stored next to a `<id>.json` with the same kind of metadata the PNGs carry. Every video's
 last frame is also stored as an image, and its id is in the result (`last_frame`), so a clip can
-be continued with `animate_image`. Jobs live in
-memory: after a restart of flux-mcp, `check_video` no longer knows them. Video limits: sides
+be continued with `animate_image`. Progress reads like `part 3 of 6 (~12 min in all):
+generating, step 2/4, ~40 s left`; the steps come from ComfyUI's websocket. Video limits: sides
 256–1280 px, 5–121 frames, an hour per job.
+
+**Jobs survive restarts.** Each job is also a JSON record in `<FLUX_OUTPUT_DIR>/jobs/`: the graph
+or long-video plan, the ComfyUI prompt in flight and, once done, the result's id. After flux-mcp
+restarts, `check_video(job_id)` returns a finished job's video, and resumes an unfinished one:
+it waits for the prompt ComfyUI was running (or submits it again if ComfyUI lost it), and a long
+video skips the parts it already rendered. `cancel_video` interrupts the prompt in ComfyUI; a
+long video stops before its next part, and the parts it finished stay stored (their ids are in
+the reply).
 
 **Long videos.** Wan 2.2 makes clips of about 5 s; longer ones loop or drift.
 `generate_long_video` renders a video in parts and joins them in one call (one job id):
 
 1. The first frame is `start_image`, or a FLUX image of the first part's prompt.
-2. For each part: if it has a text `end`, FLUX draws that frame from the part's first frame
-   (`edit_image`, so characters and setting carry over). Parts with an `end` render first→last
-   frame toward it; parts without one continue from the previous part's last frame.
+2. For each part: if it has a text `end`, FLUX draws that frame from the part's first frame,
+   with the video's first frame as a second reference ("keep the same place, characters and
+   style as in the second image"), so the setting doesn't drift part by part. Parts with an
+   `end` render first→last frame toward it; parts without one continue from the previous
+   part's last frame.
 3. The next part starts from the drawn end frame when there is one (cleaner than a decoded
    frame, so nothing drifts), otherwise from the last frame of the clip.
 4. ComfyUI joins the clips (`join_videos.json`). Every clip after the first loses its first
    frame, because it repeats the previous clip's last; two 81-frame parts make 161 frames.
 
-The result lists each part's clip and the keyframes (image ids), so a single part can be redone
-with `interpolate_video` or `animate_image`. Time is roughly the sum of the parts.
+The result lists each part's clip and the keyframes (image ids). Time is roughly the sum of the
+parts. The video's metadata keeps every part's prompt, seed, clip, first frame and end frame.
+
+Working on a long video stays on the server:
+
+- **Approve keyframes first.** `keyframes_only=true` draws the first frame and the text ends in
+  seconds and returns them with `segments` whose ends are image ids. Fix a wrong one with
+  `edit_image`, then pass `start_image` and the segments back to render. (A part without an
+  `end` has no known last frame yet, so the next text end is drawn from the latest keyframe.)
+- **Redo a part.** `regenerate_segment(video, part)` renders that part again from the same first
+  frame, toward the next part's first frame, and joins it with the existing clips: minutes, not
+  the whole render. A new `end` on a middle part needs `ripple=true`, which also re-renders the
+  parts after it (keeping their end keyframes).
+- **Review and splice.** `video_contact_sheet` shows the frames; `get_video_frame` takes one as
+  an image id (a new start or anchor frame); `join_videos` cuts and joins clips.
+- **Finish.** `finish_video` upscales, interpolates to 32/48 fps and re-encodes the final cut.
+  Frames are read by flux-mcp itself (PyAV), so frame grabs and contact sheets don't queue
+  behind a render in ComfyUI.
 
 Images pasted into a chat cannot be forwarded to a tool, because the model only receives them and
 cannot hand the bytes on. In that case the model sends the user a link instead.
@@ -167,6 +199,12 @@ To use other files (int8, bf16, the base checkpoint), edit the loader nodes in
 | `text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors` | 6.7 GB | text encoder |
 | `vae/wan_2.1_vae.safetensors` | 0.3 GB | VAE (the A14B models use the 2.1 VAE) |
 | `loras/wan2.2_{t2v,i2v}_lightx2v_4steps_lora_*_{high,low}_noise.safetensors` | 4 × 1.2 GB | Lightning LoRAs for `quality="fast"` |
+
+`finish_video` also needs a frame interpolation model for `fps`:
+`scripts/download_frame_interpolation.sh [MODELS_DIR]` fetches
+`frame_interpolation/film_net_fp16.safetensors` (69 MB, from
+[Comfy-Org/frame_interpolation](https://huggingface.co/Comfy-Org/frame_interpolation), the file
+ComfyUI's frame interpolation template uses). Upscaling reuses `RealESRGAN_x4plus.pth`.
 
 Only one 14B expert fits on a 24 GB card at a time, so ComfyUI swaps them through system RAM
 during each job; keep ~40 GB of RAM free for that. The fp8 weights run on Ampere too (ComfyUI
@@ -224,7 +262,10 @@ Configuration (environment or `.env`):
 | `FLUX_UPLOAD_LINK_MAX_ACTIVE` | `100` | most upload links open at once |
 | `FLUX_VIDEO_WAIT_S` | `50` | how long a video tool call waits before returning a job id; keep it below your client's tool timeout |
 | `FLUX_VIDEO_TIMEOUT_S` | `3600` | a video job still running after this is cancelled in ComfyUI |
-| `FLUX_VIDEO_MAX_SIDE`, `FLUX_VIDEO_MAX_FRAMES`, `FLUX_VIDEO_JOB_RETENTION_S` | `1280`, `121`, `86400` | video limits; finished jobs stay readable by `check_video` this long |
+| `FLUX_VIDEO_MAX_SIDE`, `FLUX_VIDEO_MAX_FRAMES`, `FLUX_VIDEO_JOB_RETENTION_S` | `1280`, `121`, `86400` | video limits; finished jobs (and their records) stay readable by `check_video` this long |
+| `FLUX_VIDEO_CRF` | — | H.264 CRF for every saved video (lower is better, 18 looks lossless); unset keeps ComfyUI's default encoding |
+| `FLUX_VIDEO_INTERP_MODEL` | `film_net_fp16.safetensors` | frame interpolation model for `finish_video` (FILM or RIFE, in ComfyUI's `frame_interpolation` folder) |
+| `FLUX_VIDEO_MAX_JOIN_FRAMES`, `FLUX_VIDEO_FINISH_MAX_GIB` | `2400`, `48` | most frames one join holds; largest frame buffer `finish_video` may build in ComfyUI (4× upscale or interpolation of every frame) |
 | `FLUX_MAX_SIDE`, `FLUX_MIN_SIDE`, `FLUX_MAX_COUNT`, `FLUX_MAX_PROMPT_CHARS`, `FLUX_MAX_INPUT_BYTES`, `FLUX_TIMEOUT_S`, `FLUX_PREVIEW_MAX_SIDE` | see `config.py` | limits |
 | `COMFYUI_EXTRA_ARGS` | — | extra ComfyUI flags (compose only), e.g. `--default-device 1` on a two-GPU machine (see below) |
 | `MCP_PORT`, `MCP_HOST` | `3000`, `0.0.0.0` | from mcp-service-kit (the image sets `MCP_PORT=8300`) |
@@ -254,6 +295,13 @@ Video, same machine, 832×480 × 81 frames (5 s):
 | the same with `quality="high"` | ~15 min (20 steps of ~45 s; cfg 3.5 doubles each step) |
 | `generate_long_video`, 2 parts, one with a text `end` | ~4 min |
 | `generate_long_video`, 2 parts of 17 frames | ~40 s |
+| `generate_long_video(keyframes_only=true)`, first frame + one text end | ~35 s |
+| `regenerate_segment`, one 17-frame part + join | ~23 s |
+| `join_videos`, 62 frames | ~2 s |
+| `finish_video(upscale=2)`, 17 frames 848×480 | ~25 s |
+| `finish_video(fps=32)`, 17 frames 848×480 (FILM) | ~3 s |
+| `finish_video(upscale=2, fps=48)`, 17 frames 848×480 | ~30 s |
+| `get_video_frame` / `video_contact_sheet` | well under 1 s (no ComfyUI) |
 
 ComfyUI streams the 14B experts' weights from RAM instead of keeping both in VRAM, so a video
 holds only ~5–9 GB on GPU 0 while it samples; the experts are set up again on every job.
@@ -307,7 +355,8 @@ and header.
 `workflows/flux3_klein_t2i.json` and `flux3_klein_edit.json` are ComfyUI API-format graphs,
 flattened by hand from Black Forest Labs' Klein templates (MIT, in the model repo's
 `workflows/`). `wan22_{t2v,i2v,flf}.json` follow ComfyUI's `video_wan2_2_14B_*` templates, and
-`join_videos.json` concatenates clips (one copy of its loader chain per clip). `workflows/nodes.yaml` maps tool parameters to node inputs and describes the
+`join_videos.json` concatenates clips (one copy of its loader chain per clip, each with its own
+frame range), and `finish_video.json` upscales, interpolates and re-encodes a video. `workflows/nodes.yaml` maps tool parameters to node inputs and describes the
 upsampler nodes and the reference-image inputs (extra references get copies of the image
 loader node, wired into the reference and upsampler nodes), so you can swap models or add a workflow without code changes. To start from
 a workflow built in the web UI, use *Export (API)* and map its node ids in `nodes.yaml`.
@@ -325,7 +374,7 @@ How the pieces fit together, with diagrams: [docs/ARCHITECTURE.md](docs/ARCHITEC
 Layout follows mcp-service-kit's example: `server.py` (server, auth, `main`), `service.py`
 (tool discovery, image route), `features/*/tool.py` (one tool each), `flux_service.py` and
 `comfy_client.py` (business logic, no MCP imports), `workflows.py`, `images.py`,
-`video_jobs.py`, `config.py`.
+`video_jobs.py`, `long_video.py`, `video_files.py`, `config.py`.
 
 ## License
 

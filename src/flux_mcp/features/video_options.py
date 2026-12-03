@@ -1,5 +1,5 @@
 """
-Parameters shared by the video tools (generate_video, animate_image, interpolate_video)
+Parameters shared by the video tools
 
 Not a feature: service.py only registers packages.
 """
@@ -37,4 +37,10 @@ NegativePrompt = Annotated[
 WaitS = Annotated[
     float,
     Field(description="Seconds to wait for the video before returning a job id", ge=0, le=55),
+]
+VideoRef = Annotated[str, Field(description="Video id or URL from this server")]
+Crf = Annotated[
+    float | None,
+    Field(description="H.264 quality: lower is better and larger (18 looks lossless, 23 is "
+                      "typical, 28 small). Leave unset for the server's default.", ge=0, le=51),
 ]

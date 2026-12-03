@@ -9,8 +9,10 @@ frame count ComfyUI would report) plus a PNG per SaveImage node.
 
 import io
 import json
+from fractions import Fraction
 from pathlib import Path
 
+import av
 import httpx
 import pytest
 from PIL import Image
@@ -27,6 +29,23 @@ def png(width: int, height: int, color: str = "red", mode: str = "RGB") -> bytes
     return out.getvalue()
 
 
+def mp4(width: int = 64, height: int = 48, frames: int = 17, fps: int = 16) -> bytes:
+    """A real H.264 MP4 whose frame i is a flat gray of level 10 * i (capped at 250)"""
+    out = io.BytesIO()
+    with av.open(out, "w", format="mp4") as container:
+        stream = container.add_stream("libx264", rate=fps)
+        stream.width, stream.height, stream.pix_fmt = width, height, "yuv420p"
+        stream.time_base = Fraction(1, fps)
+        for i in range(frames):
+            level = min(10 * i, 250)
+            image = Image.new("RGB", (width, height), (level, level, level))
+            frame = av.VideoFrame.from_image(image)
+            frame.pts = i
+            container.mux(stream.encode(frame))
+        container.mux(stream.encode())
+    return out.getvalue()
+
+
 class FakeComfy:
     def __init__(self):
         self.prompts: dict[str, dict] = {}
@@ -35,6 +54,8 @@ class FakeComfy:
         self.upload_sizes: dict[str, tuple[int, int]] = {}
         self.fail_with: str | None = None
         self.never_finish = False
+        # Prompts that stay running until removed from this set
+        self.hold: set[str] = set()
         self.deleted: list[str] = []
         self.remote_images: dict[str, bytes] = {}
         self.freed = 0
@@ -54,15 +75,20 @@ class FakeComfy:
         if path.startswith("/history/"):
             prompt_id = path.rsplit("/", 1)[1]
             self.polls[prompt_id] += 1
-            if self.never_finish or self.polls[prompt_id] < 3:
+            if self.never_finish or prompt_id in self.hold or self.polls[prompt_id] < 3:
                 return httpx.Response(200, json={})
             return httpx.Response(200, json={prompt_id: self._history(prompt_id)})
         if path == "/queue" and request.method == "GET":
-            running = [[1, pid, {}, {}, []] for pid, n in self.polls.items() if n == 2]
+            running = [[1, pid, {}, {}, []] for pid, n in self.polls.items()
+                       if n == 2 or ((self.never_finish or pid in self.hold) and n >= 2
+                                     and pid not in self.deleted)]
             pending = [[0, pid, {}, {}, []] for pid, n in self.polls.items() if n == 1]
             return httpx.Response(200, json={"queue_running": running, "queue_pending": pending})
         if path == "/queue" and request.method == "POST":
             self.deleted += json.loads(request.content).get("delete", [])
+            return httpx.Response(200, json={})
+        if path == "/interrupt":
+            self.deleted.append(json.loads(request.content)["prompt_id"])
             return httpx.Response(200, json={})
         if path == "/view":
             if request.url.params["filename"].endswith(".mp4"):
@@ -78,7 +104,7 @@ class FakeComfy:
             name = f"upload{len(self.uploads) + 1}.png"
             self.uploads.append(name)
             data = _multipart_file(request)
-            if data.startswith(FAKE_MP4[:12]):
+            if data[4:8] == b"ftyp":  # an MP4
                 name = name.removesuffix(".png") + ".mp4"
                 self.uploads[-1] = name
                 return httpx.Response(200, json={"name": name, "subfolder": "", "type": "input"})
@@ -101,7 +127,9 @@ class FakeComfy:
 
     def _output_size(self, graph: dict) -> tuple[int, int]:
         if graph.get("1", {}).get("class_type") == "LoadVideo":
-            return 832, 480
+            scale = 4 * graph["5"]["inputs"]["scale_by"] if "4" in graph and \
+                graph["4"]["class_type"] == "ImageUpscaleWithModel" else 1
+            return int(832 * scale), int(480 * scale)
         if "7" in graph and "width" in graph["7"]["inputs"]:
             return graph["7"]["inputs"]["width"], graph["7"]["inputs"]["height"]
         width, height = self.upload_sizes[graph["1"]["inputs"]["image"]]
@@ -141,11 +169,18 @@ class FakeComfy:
 
 
     def _frames(self, graph: dict) -> int:
-        """Frames a Wan graph renders, or a join of 81-frame clips trimmed by ImageFromBatch"""
+        """
+        Frames a Wan graph renders, a join of the frame ranges its ImageFromBatch nodes
+        take from each clip, or a finish of an 81-frame video
+        """
         if graph.get("1", {}).get("class_type") == "LoadVideo":
-            return sum(81 - node["inputs"]["batch_index"] for node in graph.values()
+            interpolate = [n for n in graph.values() if n["class_type"] == "FrameInterpolate"]
+            if any(n["class_type"] == "CreateVideo" and n["inputs"]["images"] != ["4", 0]
+                   for n in graph.values()):
+                return 80 * interpolate[0]["inputs"]["multiplier"] + 1 if interpolate else 81
+            return sum(node["inputs"]["length"] for node in graph.values()
                        if node.get("class_type") == "ImageFromBatch"
-                       and node["inputs"]["length"] > 1)
+                       and graph[node["inputs"]["image"][0]]["class_type"] == "GetVideoComponents")
         return graph["7"]["inputs"]["length"]
 
 

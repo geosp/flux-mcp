@@ -114,6 +114,8 @@ video_t2v: &video_t2v
     lora_strength:   [["18", "strength_model"], ["19", "strength_model"]]
     fps:             [["11", "fps"]]
     poster_frame:    [["13", "batch_index"]]
+    encoding:        [["12", "format.codec.encoding"]]
+    crf:             [["12", "format.codec.encoding.crf"]]
 
 video_t2v_hq:
   <<: *video_t2v
@@ -147,9 +149,9 @@ video_flf_hq:
   <<: *video_flf
   defaults: *video_base
 
-# Joins clips into one video (generate_long_video). Each clip gets a copy of the chain
-# LoadVideo -> GetVideoComponents -> ImageFromBatch, which drops the clip's first frame: it
-# repeats the previous clip's last frame (for the first clip it is the start image, 1/16 s).
+# Joins clips into one video (join_videos, generate_long_video). Each clip gets a copy of the
+# chain LoadVideo -> GetVideoComponents -> ImageFromBatch; per_image sets each copy's frame range
+# (start, length). Long-video parts drop their first frame: it repeats the previous part's last.
 # CreateVideo takes the frame rate from the first clip.
 join_videos:
   file: join_videos.json
@@ -159,6 +161,31 @@ join_videos:
     chain: ["2", "3"]
     consumers: [["4", "images.image{i}"]]
     max: 50
+    per_image:
+      start:  ["3", "batch_index"]
+      length: ["3", "length"]
   outputs: {video: "6", poster: "8", last_frame: "10"}
   params:
     poster_frame: [["7", "batch_index"]]
+    encoding:     [["6", "format.codec.encoding"]]
+    crf:          [["6", "format.codec.encoding.crf"]]
+
+# Post-processing of a stored video (finish_video): 4x RealESRGAN per frame scaled back to the
+# requested factor, then FILM frame interpolation (ComfyUI's core FrameInterpolate; the model
+# goes in models/frame_interpolation), then an H.264 encode. stages: a step the request doesn't
+# ask for is bypassed: its nodes are removed and whatever read its output reads its input.
+finish_video:
+  file: finish_video.json
+  stages:
+    upscale:     {nodes: ["3", "4", "5"], input: ["4", "image"], output: "5"}
+    interpolate: {nodes: ["6", "7"], input: ["7", "images"], output: "7"}
+  outputs: {video: "9", poster: "11", last_frame: "13"}
+  params:
+    video:        [["1", "file"]]
+    scale:        [["5", "scale_by"]]
+    interp_model: [["6", "model_name"]]
+    multiplier:   [["7", "multiplier"]]
+    fps:          [["8", "fps"]]
+    poster_frame: [["10", "batch_index"]]
+    encoding:     [["9", "format.codec.encoding"]]
+    crf:          [["9", "format.codec.encoding.crf"]]

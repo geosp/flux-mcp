@@ -23,14 +23,14 @@
   "3": {
     "class_type": "ImageFromBatch",
     "_meta": {
-      "title": "Drop first frame (repeats the previous clip's last)"
+      "title": "Frames to keep (start, length)"
     },
     "inputs": {
       "image": [
         "2",
         0
       ],
-      "batch_index": 1,
+      "batch_index": 0,
       "length": 4096
     }
   },
@@ -74,7 +74,9 @@
       ],
       "filename_prefix": "flux-mcp/joined",
       "format": "mp4",
-      "format.codec": "h264"
+      "format.codec": "h264",
+      "format.codec.encoding": "auto",
+      "format.codec.encoding.crf": 18.0
     }
   },
   "7": {

@@ -57,6 +57,19 @@ Wan 2.2.
   an image id) whenever the story must reach a particular state; that keeps characters and
   setting consistent. Every video result also has a last_frame image id, which animate_image
   can continue from.
+- Before a long render with text ends, call generate_long_video with keyframes_only=true: it
+  draws the keyframes in seconds. Show them to the user, fix any that are wrong (edit_image),
+  then render with the returned start_image and segments. A wrong keyframe found after the
+  render costs the whole render.
+- Fixing a finished long video: regenerate_segment re-renders one part (by number) and rejoins
+  it; ripple=true also re-renders the parts after it. video_contact_sheet shows a grid of frames
+  to review continuity; get_video_frame takes any frame as an image id (a new start or end
+  frame); join_videos splices clips or frame ranges; finish_video upscales, raises the frame
+  rate (32 or 48 fps) or re-encodes the final cut. Do all of this on the server, never by
+  downloading and re-uploading video.
+- cancel_video stops a job (a long video stops before its next part). Video jobs survive a
+  server restart: check_video picks them up again. Its progress says how long is left; poll at
+  about that pace.
 - unload_models frees GPU memory; models reload on the next request. The server also unloads
   them by itself after a period without requests.
 """
