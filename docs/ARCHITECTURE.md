@@ -163,6 +163,13 @@ Two `nodes.yaml` features exist for the video post-processing graphs:
   read its output to whatever fed its input. `finish_video` has an `upscale` stage
   (RealESRGAN, then scale to 2× or 4×) and an `interpolate` stage (`FrameInterpolate` with FILM);
   a call that asks only for `crf` bypasses both and just re-encodes.
+- Hard cuts: `FrameInterpolate` blends every neighboring pair, one pair at a time, with source
+  frame i at output i × m. `workflows.hold_at_cuts` rewires its readers to a rebuilt batch:
+  `ImageFromBatch` slices of each shot, and at each cut `RepeatImageBatch` of the frame before
+  it in place of the m − 1 blended frames, joined by `BatchImagesNode` (nested past 50 pieces,
+  slices of at most 4096 frames). The frame count and the time of each cut stay the same. Cuts
+  live in the video's metadata (`cuts`, the first frame of each new shot): `join_videos` writes
+  them, carries the clips' own, and `finish_video` scales them by its multiplier.
 
 ### The video graphs
 

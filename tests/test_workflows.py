@@ -3,7 +3,8 @@ from pathlib import Path
 
 import pytest
 
-from flux_mcp.workflows import load_workflows
+from flux_mcp import workflows as workflows_module
+from flux_mcp.workflows import hold_at_cuts, load_workflows
 
 from .conftest import WORKFLOWS_DIR
 
@@ -200,3 +201,53 @@ def test_finish_stages_are_bypassed(workflows, bypass, kept, feeds_video):
 def test_unknown_stage(workflows):
     with pytest.raises(KeyError, match="no stage 'denoise'"):
         workflows["finish_video"].fill("", False, bypass=["denoise"])
+
+
+def run_frames(graph: dict, node: str, frames: int) -> list:
+    """
+    Evaluate a finish graph's frames from ``node`` on: source frame i is the label i, a
+    frame FrameInterpolate makes between i and i + 1 is the tuple (i, i + 1)
+    """
+    def run(link):
+        n = graph[link[0]]
+        kind, inputs = n["class_type"], n["inputs"]
+        if kind == "GetVideoComponents":
+            return list(range(frames))
+        if kind == "FrameInterpolate":
+            images, m = run(inputs["images"]), inputs["multiplier"]
+            out = [images[0]]
+            for a, b in zip(images, images[1:]):
+                out += [(a, b)] * (m - 1) + [b]
+            return out
+        if kind == "ImageFromBatch":
+            images = run(inputs["image"])
+            return images[inputs["batch_index"]:inputs["batch_index"] + inputs["length"]]
+        if kind == "RepeatImageBatch":
+            return run(inputs["image"]) * inputs["amount"]
+        if kind == "BatchImagesNode":
+            return [f for i in range(len(inputs)) for f in run(inputs[f"images.image{i}"])]
+        raise AssertionError(kind)
+    return run([node, 0])
+
+
+@pytest.mark.parametrize("cuts, slice_, batch", [
+    ([3, 4], 4096, 50),
+    ([1, 5, 9], 4096, 50),
+    ([2, 6], 5, 3),  # short slices and nested batches
+])
+def test_hold_at_cuts(workflows, monkeypatch, cuts, slice_, batch):
+    monkeypatch.setattr(workflows_module, "MAX_SLICE", slice_)
+    monkeypatch.setattr(workflows_module, "MAX_BATCH", batch)
+    graph = workflows["finish_video"].fill("", False, bypass=["upscale"], video="v.mp4",
+                                           multiplier=3)
+    hold_at_cuts(graph, "7", 10, cuts, 3)
+    assert graph["8"]["inputs"]["images"] == graph["10"]["inputs"]["image"] != ["7", 0]
+    out = run_frames(graph, graph["8"]["inputs"]["images"][0], 10)
+    assert len(out) == 9 * 3 + 1
+    for i in range(10):
+        assert out[3 * i] == i  # every source frame keeps its time
+    for c in cuts:
+        # The frames between the shots hold the last frame before the cut
+        assert out[3 * (c - 1):3 * c + 1] == [c - 1, c - 1, c - 1, c]
+    blended = {f for f in out if isinstance(f, tuple)}
+    assert blended == {(i, i + 1) for i in range(9) if i + 1 not in cuts}

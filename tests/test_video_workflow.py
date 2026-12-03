@@ -187,6 +187,61 @@ async def test_finish_video_memory_limit(flux):
         await flux.finish_video(real_video(flux).id, upscale=4)
 
 
+def stored(flux, result):
+    return flux.store.video_metadata(result.video.id)
+
+
+async def test_join_records_cuts(flux, fake_comfy):
+    a, b = real_video(flux, frames=33), real_video(flux, frames=17)
+    # Not seamless: every join is a cut
+    hard = await (await flux.join_videos(
+        [ClipRange(video=a.id), ClipRange(video=b.id), ClipRange(video=a.id, end=9)],
+        seamless=False,
+    )).task
+    assert stored(flux, hard)["cuts"] == [33, 50]
+    # Seamless: a run-on join is no cut, but continuing from a trimmed clip is
+    soft = await (await flux.join_videos(
+        [ClipRange(video=a.id), ClipRange(video=b.id, end=10), ClipRange(video=a.id)],
+    )).task
+    assert stored(flux, soft)["cuts"] == [43]
+    # A joined video's own cuts move with it, if its range keeps them
+    again = await (await flux.join_videos(
+        [ClipRange(video=a.id, end=9), ClipRange(video=hard.video.id, start=20, end=40)],
+        seamless=False,
+    )).task
+    assert stored(flux, again)["cuts"] == [10, 23]
+
+
+async def test_finish_video_holds_at_recorded_cuts(flux, fake_comfy):
+    a, b = real_video(flux, frames=33), real_video(flux, frames=17)
+    joined = (await (await flux.join_videos(
+        [ClipRange(video=a.id), ClipRange(video=b.id)], seamless=False,
+    )).task).video
+    result = await (await flux.finish_video(joined.id, fps=48)).task
+    graph = fake_comfy.prompts["p2"]
+    holds = [n for n in graph.values() if n["class_type"] == "RepeatImageBatch"]
+    assert [(graph[h["image"][0]]["inputs"]["batch_index"], h["amount"])
+            for h in (n["inputs"] for n in holds)] == [(32 * 3, 2)]
+    assert graph[graph["8"]["inputs"]["images"][0]]["class_type"] == "BatchImagesNode"
+    assert stored(flux, result)["cuts"] == [99]
+    # Upscaling alone keeps the cuts where they are; [] blends across them
+    upscaled = await (await flux.finish_video(joined.id, upscale=2)).task
+    assert stored(flux, upscaled)["cuts"] == [33]
+    await (await flux.finish_video(joined.id, fps=32, cuts=[])).task
+    assert not any(n["class_type"] == "RepeatImageBatch"
+                   for n in fake_comfy.prompts["p4"].values())
+
+
+async def test_finish_video_with_given_cuts(flux, fake_comfy):
+    source = real_video(flux, frames=33)
+    await (await flux.finish_video(source.id, fps=32, cuts=[20, 5, 20])).task
+    graph = fake_comfy.prompts["p1"]
+    assert sorted(graph[n["inputs"]["image"][0]]["inputs"]["batch_index"]
+                  for n in graph.values() if n["class_type"] == "RepeatImageBatch") == [8, 38]
+    with pytest.raises(ValueError, match="cuts must be frames 1 to 32"):
+        await flux.finish_video(source.id, fps=32, cuts=[33])
+
+
 async def test_configured_crf_applies_to_renders(flux, fake_comfy):
     flux.config.video_crf = 21
     await (await flux.generate_video("a fox")).task

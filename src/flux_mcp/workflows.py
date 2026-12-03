@@ -228,6 +228,61 @@ def _bypass(graph: dict[str, Any], stage: Stage) -> None:
                 other["inputs"][name] = source
 
 
+# ComfyUI limits: ImageFromBatch takes at most 4096 frames, BatchImagesNode 50 inputs
+MAX_SLICE = 4096
+MAX_BATCH = 50
+
+
+def hold_at_cuts(
+    graph: dict[str, Any], node: str, frames: int, cuts: list[int], multiplier: int
+) -> None:
+    """
+    Replace the frames interpolated across hard cuts with copies of the frame before
+
+    ``node`` interpolates ``frames`` frames into ``(frames - 1) * multiplier + 1``, frame i
+    landing at i * multiplier. A cut c (1 to frames - 1, sorted) means frame c starts a new
+    shot: the multiplier - 1 frames blended from frames c - 1 and c become copies of frame
+    c - 1. The frame count and the time of each cut stay the same. Everything that read
+    ``node`` reads the result instead.
+    """
+    readers = [(other["inputs"], name) for other in graph.values()
+               for name, value in other["inputs"].items() if value == [node, 0]]
+    next_id = max(int(n) for n in graph if n.isdigit()) + 1
+
+    def add(class_type: str, title: str, **inputs: Any) -> list[Any]:
+        nonlocal next_id
+        graph[str(next_id)] = {"class_type": class_type, "_meta": {"title": title},
+                               "inputs": inputs}
+        next_id += 1
+        return [str(next_id - 1), 0]
+
+    pieces: list[list[Any]] = []
+
+    def keep(first: int, count: int) -> None:
+        for start in range(first, first + count, MAX_SLICE):
+            pieces.append(add("ImageFromBatch", "Frames of one shot", image=[node, 0],
+                              batch_index=start, length=min(MAX_SLICE, first + count - start)))
+
+    first = 0
+    for cut in cuts:
+        last = (cut - 1) * multiplier
+        keep(first, last - first + 1)
+        frame = add("ImageFromBatch", "Last frame before a cut", image=[node, 0],
+                    batch_index=last, length=1)
+        pieces.append(add("RepeatImageBatch", "Hold it until the cut", image=frame,
+                          amount=multiplier - 1))
+        first = cut * multiplier
+    keep(first, (frames - 1) * multiplier + 1 - first)
+    while len(pieces) > 1:
+        pieces = [
+            add("BatchImagesNode", "Shots in order",
+                **{f"images.image{i}": piece for i, piece in enumerate(group)})
+            for group in (pieces[i:i + MAX_BATCH] for i in range(0, len(pieces), MAX_BATCH))
+        ]
+    for inputs, name in readers:
+        inputs[name] = pieces[0]
+
+
 def _aspect(width: int | None, height: int | None) -> str:
     if not width or not height:
         return "1:1"
