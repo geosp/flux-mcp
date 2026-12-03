@@ -62,13 +62,15 @@ flowchart TB
         comfy["comfy_client.py<br/>ComfyUI HTTP API"]
         store["images.py<br/>ImageStore"]
         jobs["video_jobs.py<br/>VideoJobs"]
+        long["long_video.py<br/>LongVideoPlan"]
+        frames["video_files.py<br/>PyAV frames"]
     end
 
     data[("workflows/<br/>*.json, nodes.yaml, prompts/")]
 
     server --> service --> tools --> flux
     tools --> results
-    flux --> wf & comfy & store & boxes & jobs
+    flux --> wf & comfy & store & boxes & jobs & long & frames
     wf --> data
 ```
 
@@ -80,9 +82,11 @@ flowchart TB
 | `results.py` | Maps errors to MCP tool errors, forwards progress, builds the preview + URL result, waits on video jobs |
 | `flux_service.py` | The real work: limits, seeds, sizes, loading input images, choosing a workflow, running it, storing outputs |
 | `workflows.py` | Loads workflow JSON + `nodes.yaml` and fills in parameters (see below) |
-| `comfy_client.py` | `submit`, `wait`, `fetch`, `upload`, `cancel`, `free` against ComfyUI's HTTP API |
+| `comfy_client.py` | `submit`, `wait`, `fetch`, `upload`, `cancel`, `free` against ComfyUI's HTTP API; sampler steps from its websocket |
 | `images.py` | Saves PNGs and MP4s (with a poster frame and JSON sidecar) under random ids, resolves ids, makes JPEG previews |
-| `video_jobs.py` | Runs video renders as background tasks under a job id, keeps their progress and result |
+| `video_jobs.py` | Runs video renders as background tasks under a job id, keeps their progress and result, and a JSON record of each so they survive a restart |
+| `long_video.py` | The plan of a long video: its parts, what each rendered, and how to rebuild the plan from a finished video's metadata |
+| `video_files.py` | Reads frames from stored videos with PyAV (frame grabs, contact sheets) |
 | `boxes.py` | Validates bounding boxes and turns them into the layout rows FLUX 3 expects |
 | `uploads.py` | Short-lived upload links: tokens kept as sha256 hashes, per-link file limits, expiry |
 | `auth.py` | Constant-time bearer-token check for `/mcp` |
@@ -143,9 +147,22 @@ Python changes.
 | `video_t2v` / `video_t2v_hq` | `wan22_t2v.json` | `generate_video` |
 | `video_i2v` / `video_i2v_hq` | `wan22_i2v.json` | `animate_image` |
 | `video_flf` / `video_flf_hq` | `wan22_flf.json` | `interpolate_video` |
-| `join_videos` | `join_videos.json` | `generate_long_video` |
+| `join_videos` | `join_videos.json` | `join_videos`, `generate_long_video`, `regenerate_segment` |
+| `finish_video` | `finish_video.json` | `finish_video` |
 
-The `_hq` entries reuse the same graphs; only their `defaults` differ.
+The `_hq` entries reuse the same graphs; only their `defaults` differ. Every `SaveVideo` node has
+`encoding` and `crf` parameters: `crf` given (per call or `FLUX_VIDEO_CRF`) sets `encoding` to
+`re-encode`.
+
+Two `nodes.yaml` features exist for the video post-processing graphs:
+
+- `references.per_image` names inputs each copy of a reference chain sets for itself, from
+  `fill(image_values=[...])`. `join_videos` uses it for each clip's frame range
+  (`ImageFromBatch` `batch_index` and `length`).
+- `stages` are optional steps. `fill(bypass=[...])` removes a stage's nodes and relinks whatever
+  read its output to whatever fed its input. `finish_video` has an `upscale` stage
+  (RealESRGAN, then scale to 2× or 4×) and an `interpolate` stage (`FrameInterpolate` with FILM);
+  a call that asks only for `crf` bypasses both and just re-encodes.
 
 ### The video graphs
 
@@ -233,8 +250,64 @@ URLs are downloaded and stored once.
 
 Bad input fails the first call, before anything is queued. A failure in ComfyUI is kept with
 the job and returned as a tool error by the call that collects it. Waiting never cancels a
-job, so a client that disconnects can pick the result up later. Jobs live in memory and are
-dropped `FLUX_VIDEO_JOB_RETENTION_S` after they finish.
+job, so a client that disconnects can pick the result up later.
+
+A text `end` is drawn with two references: the part's first frame and the video's first frame
+(the plan's `anchor`), with an instruction to keep that place, those characters and that style.
+Drawing from the part's first frame alone let the set drift a little with every part.
+
+The job's state is a `LongVideoPlan` (`long_video.py`): per part its prompt, length, seed,
+requested `end`, and as it renders its `start_frame`, `end_frame`, clip id and the ComfyUI
+`prompt_id` in flight. The renderer skips parts that already have a clip, which gives three
+more uses of the same loop:
+
+- **`keyframes_only`** draws the first frame and the text ends without rendering, and returns
+  them with segments whose ends are image ids, for approval.
+- **`regenerate_segment`** rebuilds the plan from a finished video's metadata (`segments` lists
+  every part's frames, seed and clip; older videos only have `keyframes`, and the frames are
+  recovered from it), clears the clip of the part to redo and pins its `end_frame` to the next
+  part's `start_frame`, so the clips after it still fit. With `ripple`, the later parts are
+  cleared too and continue from the new one.
+- **Resuming** after a restart (below) runs the saved plan again.
+
+### Job records, cancelling and progress
+
+`VideoJobs` writes `<FLUX_OUTPUT_DIR>/jobs/<job_id>.json` when a job starts, whenever it records
+progress (`job.save()`) and when it ends: its kind (`graph`: one filled graph, or `long_video`:
+a plan), its state, and its result's id or its error. Records are deleted
+`FLUX_VIDEO_JOB_RETENTION_S` after their last change.
+
+```mermaid
+flowchart TD
+    c(["check_video(job_id)"]) --> m{"in memory?"}
+    m -- yes --> w["wait, report progress"]
+    m -- no --> r{"record?"}
+    r -- no --> u["unknown job"]
+    r -- "done / failed / cancelled" --> rest["rebuild the result<br/>from the stored video"]
+    r -- running --> res["start the job again under its id"]
+    res --> p{"prompt_id in state?"}
+    p -- yes --> wait["wait for that prompt"] -- "ComfyUI lost it" --> sub["submit the graph again"]
+    p -- no --> sub
+```
+
+Cancelling a job cancels its task; `ComfyClient.wait` catches the cancellation and removes the
+prompt from the queue or interrupts it, so ComfyUI stops too, and a long video never starts its
+next part. A prompt that is neither queued, running nor in the history for 15 s (someone
+cleared ComfyUI's queue, or it restarted) fails the wait with `PromptLost` instead of waiting
+"finishing" until the timeout.
+
+ComfyUI's HTTP API only says whether a prompt is queued or running. `ComfyClient` also listens
+on `/ws` with its `client_id` (ComfyUI sends a prompt's progress only to the client that
+submitted it) and turns `progress` and `executing` messages into "step 3/4, ~40 s left". Wan's
+two `KSamplerAdvanced` nodes each report their own slice of the steps; the client adds the
+second one's `start_at_step`. Long videos add an estimate for the whole job from the parts
+done so far. Without the websocket, progress is just "generating".
+
+### Frames
+
+`get_video_frame` and `video_contact_sheet` decode the stored MP4 in flux-mcp with PyAV, the
+library ComfyUI's `LoadVideo` uses, so frame numbers match `ImageFromBatch`. They take a
+moment and never wait behind a render in ComfyUI's single queue.
 
 ### The text-to-image graph
 

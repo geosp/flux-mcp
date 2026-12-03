@@ -264,9 +264,11 @@ async def test_long_video_plans_keyframes_and_joins(flux, fake_comfy):
     assert kinds(fake_comfy) == ["t2i", "i2v", "edit", "flf", "flf", "join"]
     p = fake_comfy.prompts
     first_frame, drawn_end = result.metadata["keyframes"][:2]
-    # Part 2's end frame is drawn from part 1's last frame, with the part's seed
-    assert p["p3"]["21"]["inputs"]["prompt"].endswith(
-        "User request: the fox drinking at the river\nOutput the caption.")
+    # Part 2's end frame is drawn from part 1's last frame, with the first frame as a
+    # second reference so the setting holds, and with the part's seed
+    assert "User request: the fox drinking at the river\nKeep the same place" in \
+        p["p3"]["21"]["inputs"]["prompt"]
+    assert p["p3"]["24"]["inputs"]["image"] != p["p3"]["11"]["inputs"]["image"]
     assert p["p3"]["8"]["inputs"]["seed"] == 101
     # Part 3 starts from part 2's drawn end frame, not from its decoded last frame
     assert result.metadata["keyframes"] == [first_frame, drawn_end, given_end.id]
@@ -281,8 +283,15 @@ async def test_long_video_plans_keyframes_and_joins(flux, fake_comfy):
     assert sorted(trims) == [0, 1, 1]
     assert p["p6"]["3"]["inputs"]["batch_index"] == 0
 
-    assert result.frames == 241 and (result.width, result.height) == (832, 480)
-    assert [s["prompt"] for s in result.metadata["segments"]] == [s.prompt for s in segments]
+    assert result.frames == 81 + 80 + 48 and (result.width, result.height) == (832, 480)
+    assert result.metadata["anchor"] == first_frame
+    stored = result.metadata["segments"]
+    assert [s["prompt"] for s in stored] == [s.prompt for s in segments]
+    # Each part records where it started and what it rendered toward
+    assert stored[0]["start_frame"] == first_frame and stored[0]["end_frame"] is None
+    assert stored[1]["start_frame"] == flux.store.video_metadata(stored[0]["video"])["last_frame"]
+    assert (stored[1]["end_frame"], stored[2]["start_frame"]) == (drawn_end, drawn_end)
+    assert [s["seed"] for s in stored] == [100, 101, 102]
     assert all(flux.store.video_path_for(s["video"]) for s in result.metadata["segments"])
     assert flux.store.video_path_for(result.video.id).read_bytes() == FAKE_MP4
     assert result.last_frame is not None

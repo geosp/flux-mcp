@@ -115,6 +115,23 @@ class ImageStore:
         path = self.directory / f"{video_id}.mp4"
         return path if path.is_file() else None
 
+    def get_video(self, video_id: str) -> StoredVideo | None:
+        path = self.video_path_for(video_id)
+        if path is None:
+            return None
+        metadata = self.video_metadata(video_id)
+        return StoredVideo(video_id, path, self.video_url_for(video_id),
+                           metadata.get("width", 0), metadata.get("height", 0))
+
+    def video_metadata(self, video_id: str) -> dict[str, Any]:
+        """The metadata stored next to a video, or {} if it has none"""
+        if not ID_PATTERN.match(video_id):
+            return {}
+        try:
+            return json.loads((self.directory / f"{video_id}.json").read_text())
+        except (OSError, ValueError):
+            return {}
+
     def video_url_for(self, video_id: str) -> str:
         return f"{self.public_base_url}/videos/{video_id}.mp4"
 

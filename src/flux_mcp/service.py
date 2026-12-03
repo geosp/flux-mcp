@@ -78,7 +78,12 @@ class FluxMCPService(BaseService):
             base_url=flux_config.comfyui_url, timeout=60.0, transport=self.transport
         )
         downloader = httpx.AsyncClient(timeout=60.0, transport=self.transport)
-        self.flux = FluxService(flux_config, ComfyClient(comfy_http), workflows, store, downloader)
+        # Step progress comes over ComfyUI's websocket (not with a test transport)
+        ws_url = None
+        if self.transport is None:
+            ws_url = flux_config.comfyui_url.rstrip("/").replace("http", "ws", 1) + "/ws"
+        comfy = ComfyClient(comfy_http, ws_url=ws_url)
+        self.flux = FluxService(flux_config, comfy, workflows, store, downloader)
         if self.config.server.transport == "http":  # links need the HTTP routes
             self.flux.uploads = UploadLinks(flux_config.upload_link_ttl_s,
                                             flux_config.upload_link_max_active)

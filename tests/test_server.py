@@ -10,7 +10,7 @@ from flux_mcp.auth import BearerTokenVerifier
 from flux_mcp.server import FluxMCPServer
 from flux_mcp.service import FluxMCPService
 
-from .conftest import png
+from .conftest import mp4, png
 
 
 def make_server(app_config, transport, mode="stdio", auth=True, token=None):
@@ -36,9 +36,11 @@ async def test_tools_and_instructions(server):
                          "get_image", "unload_models", "list_models", "server_status",
                          "create_upload_link", "check_upload", "generate_video",
                          "animate_image", "interpolate_video", "check_video",
-                         "generate_long_video"}
+                         "generate_long_video", "get_video_frame", "video_contact_sheet",
+                         "join_videos", "finish_video", "regenerate_segment", "cancel_video"}
         assert "generate_image" in client.instructions
-        assert "check_video" in client.instructions
+        for tool in ("check_video", "keyframes_only", "regenerate_segment", "cancel_video"):
+            assert tool in client.instructions
 
 
 async def test_generate_image_returns_preview_and_url(server):
@@ -79,7 +81,8 @@ async def test_status_and_models(server):
         models = (await client.call_tool("list_models", {})).structured_content
     assert status["devices"][0]["vram_free_gib"] == 42.0
     assert models["workflows"] == [
-        "edit", "edit_hq", "join_videos", "remove_background", "t2i", "t2i_hq", "upscale",
+        "edit", "edit_hq", "finish_video", "join_videos", "remove_background", "t2i",
+        "t2i_hq", "upscale",
         "video_flf", "video_flf_hq", "video_i2v", "video_i2v_hq", "video_t2v", "video_t2v_hq",
     ]
     assert "loras" in models["model_files"]
@@ -310,3 +313,63 @@ async def test_generate_long_video(server, fake_comfy):
     assert data["status"] == "done" and len(data["segments"]) == 2
     assert len(data["keyframes"]) == 2 and data["last_frame"]["url"].endswith(".png")
     assert "Joined from 2 parts" in result.content[0].text
+
+
+async def test_long_video_workflow_tools(server, fake_comfy):
+    """Keyframes first, render from them, fix a part, splice and finish, all by tool calls"""
+    segments = [{"prompt": "a fox wakes up"},
+                {"prompt": "it runs off", "end": "the fox at the forest edge"}]
+    async with Client(server.create_mcp_app()) as client:
+        keyframes = await client.call_tool(
+            "generate_long_video", {"segments": segments, "keyframes_only": True})
+        plan = keyframes.structured_content
+        assert plan["status"] == "keyframes" and len(keyframes.content) == 3  # text + 2 frames
+        assert "start_image=" in keyframes.content[0].text
+        video = (await client.call_tool("generate_long_video", {
+            "segments": plan["segments"], "start_image": plan["start_image"]["id"],
+        })).structured_content
+        redone = (await client.call_tool("regenerate_segment", {
+            "video": video["video"]["id"], "part": 1, "prompt": "a fox stretches",
+        })).structured_content
+        assert redone["segments"][1]["video"] == video["segments"][1]["video"]
+        joined = (await client.call_tool("join_videos", {"clips": [
+            {"video": redone["video"]["id"], "end": 100},
+            {"video": video["segments"][1]["video"]},
+        ]})).structured_content
+        assert joined["frames"] == 101 + 80 and joined["seed"] is None
+        finished = (await client.call_tool("finish_video", {
+            "video": joined["video"]["id"], "upscale": 2})).structured_content
+        assert (finished["width"], finished["height"]) == (1664, 960)
+        with pytest.raises(ToolError, match="whole multiple"):
+            await client.call_tool("finish_video", {"video": joined["video"]["id"], "fps": 24})
+
+
+async def test_frame_and_contact_sheet_tools(server):
+    store = server.service.flux.store
+    video = store.save_video(mp4(frames=33), png(64, 48), 64, 48, {"tool": "generate_video"})
+    async with Client(server.create_mcp_app()) as client:
+        frame = await client.call_tool("get_video_frame", {"video": video.id, "seconds": 1})
+        sheet = await client.call_tool("video_contact_sheet", {"video": video.url})
+        with pytest.raises(ToolError, match="either frame or seconds"):
+            await client.call_tool("get_video_frame", {"video": video.id})
+    assert frame.structured_content["metadata"]["frame"] == 16
+    assert "frame: 16" in frame.content[0].text and frame.content[1].type == "image"
+    assert sheet.structured_content["metadata"]["frames"] == [0, 16, 32]
+
+
+async def test_cancel_video_tool(server, fake_comfy):
+    server.service.flux.config.video_wait_s = 0
+    fake_comfy.hold.add("p1")
+    async with Client(server.create_mcp_app()) as client:
+        job_id = (await client.call_tool("generate_video", {"prompt": "a fox"})
+                  ).structured_content["job_id"]
+        cancelled = await client.call_tool("cancel_video", {"job_id": job_id})
+        checked = await client.call_tool("check_video", {"job_id": job_id, "wait_s": 0})
+        again = await client.call_tool("cancel_video", {"job_id": job_id})
+        with pytest.raises(ToolError, match="Unknown"):
+            await client.call_tool("cancel_video", {"job_id": "0" * 32})
+    assert cancelled.structured_content["status"] == "cancelled"
+    assert "Cancelled video job" in cancelled.content[0].text
+    assert checked.structured_content["status"] == "cancelled"
+    assert "already cancelled" in again.content[0].text
+    assert fake_comfy.deleted == ["p1"]

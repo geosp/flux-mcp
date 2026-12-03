@@ -17,7 +17,7 @@ def test_shipped_workflows_load(workflows):
     assert set(workflows) == {
         "t2i", "edit", "t2i_hq", "edit_hq", "upscale", "remove_background",
         "video_t2v", "video_t2v_hq", "video_i2v", "video_i2v_hq", "video_flf", "video_flf_hq",
-        "join_videos",
+        "join_videos", "finish_video",
     }
 
 
@@ -140,18 +140,63 @@ def test_video_flf_takes_two_frames(workflows):
 
 def test_join_clones_the_loader_chain_per_clip(workflows):
     join = workflows["join_videos"]
-    graph = join.fill("", False, images=["a.mp4", "b.mp4", "c.mp4"], poster_frame=100)
+    ranges = [{"start": 0, "length": 241}, {"start": 1, "length": 80}, {"start": 5, "length": 10}]
+    graph = join.fill("", False, images=["a.mp4", "b.mp4", "c.mp4"], image_values=ranges,
+                      poster_frame=100)
     assert graph["1"]["inputs"]["file"] == "a.mp4"
+    assert (graph["3"]["inputs"]["batch_index"], graph["3"]["inputs"]["length"]) == (0, 241)
     batch = graph["4"]["inputs"]
     assert batch["images.image0"] == ["3", 0]
     for i, name in ((1, "b.mp4"), (2, "c.mp4")):
-        drop = batch[f"images.image{i}"][0]  # copy of node 3, fed by copies of 2 and 1
-        components = graph[drop]["inputs"]["image"][0]
+        trim = batch[f"images.image{i}"][0]  # copy of node 3, fed by copies of 2 and 1
+        components = graph[trim]["inputs"]["image"][0]
         loader = graph[components]["inputs"]["video"][0]
-        assert graph[drop]["class_type"] == "ImageFromBatch"
-        assert graph[drop]["inputs"]["batch_index"] == 1
+        assert graph[trim]["class_type"] == "ImageFromBatch"
+        assert graph[trim]["inputs"]["batch_index"] == ranges[i]["start"]
+        assert graph[trim]["inputs"]["length"] == ranges[i]["length"]
         assert graph[components]["class_type"] == "GetVideoComponents"
         assert graph[loader]["inputs"]["file"] == name
     assert graph["7"]["inputs"]["batch_index"] == 100
     assert join.outputs == {"video": "6", "poster": "8", "last_frame": "10"}
     assert len(join.graph) == 10  # the template is untouched
+
+
+def test_per_image_values_must_match_images(workflows):
+    join = workflows["join_videos"]
+    with pytest.raises(ValueError, match="one entry per image"):
+        join.fill("", False, images=["a.mp4", "b.mp4"], image_values=[{"start": 0}])
+    with pytest.raises(KeyError, match="per-image value 'speed'"):
+        join.fill("", False, images=["a.mp4"], image_values=[{"speed": 2}])
+
+
+def test_video_encoding_params(workflows):
+    graph = workflows["video_i2v"].fill("a", False, start_image="a.png", encoding="re-encode",
+                                        crf=23.0)
+    assert graph["12"]["inputs"]["format.codec.encoding"] == "re-encode"
+    assert graph["12"]["inputs"]["format.codec.encoding.crf"] == 23.0
+    default = workflows["video_t2v"].fill("a", False)["12"]["inputs"]
+    assert default["format.codec.encoding"] == "auto"
+
+
+@pytest.mark.parametrize("bypass, kept, feeds_video", [
+    ([], {"3", "4", "5", "6", "7"}, ["7", 0]),
+    (["upscale"], {"6", "7"}, ["7", 0]),
+    (["interpolate"], {"3", "4", "5"}, ["5", 0]),
+    (["upscale", "interpolate"], set(), ["2", 0]),
+])
+def test_finish_stages_are_bypassed(workflows, bypass, kept, feeds_video):
+    finish = workflows["finish_video"]
+    graph = finish.fill("", False, bypass=bypass, video="v.mp4")
+    assert {"3", "4", "5", "6", "7"} & set(graph) == kept
+    # Everything that read the last stage's output reads what fed the bypassed stages
+    for node in ("8", "10", "12"):
+        assert next(iter(v for k, v in graph[node]["inputs"].items() if k in ("images", "image"))
+                    ) == feeds_video
+    if "7" in graph:
+        assert graph["7"]["inputs"]["images"] == (["5", 0] if "5" in graph else ["2", 0])
+    assert len(finish.graph) == 13  # the template is untouched
+
+
+def test_unknown_stage(workflows):
+    with pytest.raises(KeyError, match="no stage 'denoise'"):
+        workflows["finish_video"].fill("", False, bypass=["denoise"])

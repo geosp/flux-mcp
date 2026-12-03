@@ -1,0 +1,172 @@
+{
+  "1": {
+    "class_type": "LoadVideo",
+    "_meta": {
+      "title": "Video"
+    },
+    "inputs": {
+      "file": "clip.mp4"
+    }
+  },
+  "2": {
+    "class_type": "GetVideoComponents",
+    "_meta": {
+      "title": "Video frames"
+    },
+    "inputs": {
+      "video": [
+        "1",
+        0
+      ]
+    }
+  },
+  "3": {
+    "class_type": "UpscaleModelLoader",
+    "_meta": {
+      "title": "Upscale model"
+    },
+    "inputs": {
+      "model_name": "RealESRGAN_x4plus.pth"
+    }
+  },
+  "4": {
+    "class_type": "ImageUpscaleWithModel",
+    "_meta": {
+      "title": "Upscale 4x"
+    },
+    "inputs": {
+      "upscale_model": [
+        "3",
+        0
+      ],
+      "image": [
+        "2",
+        0
+      ]
+    }
+  },
+  "5": {
+    "class_type": "ImageScaleBy",
+    "_meta": {
+      "title": "Scale to the requested factor"
+    },
+    "inputs": {
+      "image": [
+        "4",
+        0
+      ],
+      "upscale_method": "lanczos",
+      "scale_by": 0.5
+    }
+  },
+  "6": {
+    "class_type": "FrameInterpolationModelLoader",
+    "_meta": {
+      "title": "Frame interpolation model"
+    },
+    "inputs": {
+      "model_name": "film_net_fp16.safetensors"
+    }
+  },
+  "7": {
+    "class_type": "FrameInterpolate",
+    "_meta": {
+      "title": "Interpolate frames"
+    },
+    "inputs": {
+      "interp_model": [
+        "6",
+        0
+      ],
+      "images": [
+        "5",
+        0
+      ],
+      "multiplier": 2
+    }
+  },
+  "8": {
+    "class_type": "CreateVideo",
+    "_meta": {
+      "title": "Create video"
+    },
+    "inputs": {
+      "images": [
+        "7",
+        0
+      ],
+      "fps": 16.0
+    }
+  },
+  "9": {
+    "class_type": "SaveVideo",
+    "_meta": {
+      "title": "Save video"
+    },
+    "inputs": {
+      "video": [
+        "8",
+        0
+      ],
+      "filename_prefix": "flux-mcp/finished",
+      "format": "mp4",
+      "format.codec": "h264",
+      "format.codec.encoding": "auto",
+      "format.codec.encoding.crf": 18.0
+    }
+  },
+  "10": {
+    "class_type": "ImageFromBatch",
+    "_meta": {
+      "title": "Poster frame"
+    },
+    "inputs": {
+      "image": [
+        "7",
+        0
+      ],
+      "batch_index": 0,
+      "length": 1
+    }
+  },
+  "11": {
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "Save poster"
+    },
+    "inputs": {
+      "images": [
+        "10",
+        0
+      ],
+      "filename_prefix": "flux-mcp/finished_poster"
+    }
+  },
+  "12": {
+    "class_type": "ImageFromBatch",
+    "_meta": {
+      "title": "Last frame"
+    },
+    "inputs": {
+      "image": [
+        "7",
+        0
+      ],
+      "batch_index": -1,
+      "length": 1
+    }
+  },
+  "13": {
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "Save last frame"
+    },
+    "inputs": {
+      "images": [
+        "12",
+        0
+      ],
+      "filename_prefix": "flux-mcp/finished_last"
+    }
+  }
+}
