@@ -98,6 +98,24 @@ class FluxMCPServer(BaseMCPServer):
     def instructions(self) -> str:
         return INSTRUCTIONS
 
+    def bootstrap_instructions(self) -> str:
+        # In dynamic discovery mode this replaces the detailed INSTRUCTIONS in the
+        # initialize response (those move behind the get_instructions tool), so it
+        # must carry the rules a client needs before it has called anything.
+        return (
+            "This server generates and edits images (FLUX 3 Image Klein) and makes short "
+            "videos (Wan 2.2), through ComfyUI. Its tools are not listed in full. To use them:\n"
+            "1. Call get_instructions before your first tool call: it returns the full guide "
+            "(per-tool details, layout boxes, long-video keyframes, upload flow, result fields).\n"
+            "2. Call search_tools with a description of the task to find the tools you need.\n"
+            "3. Call call_tool with a discovered tool's name and arguments to run it.\n"
+            "Rules that hold even before you read get_instructions: never ask the user for the "
+            "server's token; to use the user's own image, send them the link from "
+            "create_upload_link (images pasted into the chat cannot be passed on) and poll "
+            "check_upload with the returned upload_id; do video editing on the server, never by "
+            "downloading and re-uploading video."
+        )
+
     def create_auth_provider(self) -> TokenVerifier | None:
         token = self.flux_config.mcp_token
         return BearerTokenVerifier(token) if token is not None else None
