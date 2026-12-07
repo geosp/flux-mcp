@@ -29,18 +29,33 @@ def server(app_config, transport):
     return server
 
 
-async def test_tools_and_instructions(server):
+async def test_dynamic_discovery_and_instructions(server):
     async with Client(server.create_mcp_app()) as client:
+        # Dynamic discovery hides the catalog: clients see only the discovery interface.
         names = {t.name for t in await client.list_tools()}
-        assert names == {"generate_image", "edit_image", "upscale_image", "remove_background",
-                         "get_image", "unload_models", "list_models", "server_status",
-                         "create_upload_link", "check_upload", "generate_video",
-                         "animate_image", "interpolate_video", "check_video",
-                         "generate_long_video", "get_video_frame", "video_contact_sheet",
-                         "join_videos", "finish_video", "regenerate_segment", "cancel_video"}
-        assert "generate_image" in client.instructions
-        for tool in ("check_video", "keyframes_only", "regenerate_segment", "cancel_video"):
-            assert tool in client.instructions
+        assert names == {"search_tools", "call_tool", "get_instructions"}
+
+        # The bootstrap sent at init points at the flow and keeps the safety rules.
+        assert "search_tools" in client.instructions
+        assert "get_instructions" in client.instructions
+        assert "never ask the user for the server's token" in client.instructions
+
+        # The detailed workflow guide is fetched on demand, no longer sent at init.
+        guide = (await client.call_tool("get_instructions", {})).data
+        for token in ("generate_image", "check_video", "keyframes_only",
+                      "regenerate_segment", "cancel_video"):
+            assert token in guide
+
+        # A client now searches before calling a hidden tool, then dispatches via call_tool.
+        found = (await client.call_tool(
+            "search_tools", {"query": "generate an image from a text description"})).data
+        assert "generate_image" in [tool["name"] for tool in found]
+        result = await client.call_tool(
+            "call_tool",
+            {"name": "generate_image", "arguments": {"prompt": "a red fox", "seed": 3}},
+        )
+        assert "seed 3" in result.content[0].text
+        assert result.data["images"][0]["url"].endswith(".png")
 
 
 async def test_generate_image_returns_preview_and_url(server):
